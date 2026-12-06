@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.0...v0.1.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **build:** document the linux/arm64/v8 index entry ([#36](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/36)) ([89ec736](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/89ec7363a3c7a115a6499f7ec3704d04ca7c75f6))
+
 ## 0.1.0 (2026-12-06)
 
 
