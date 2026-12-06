@@ -1,418 +1,295 @@
-# vault-cloudflare-secret-engine
+# openbao-plugin-secrets-cloudflare
 
-[![CI](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml)
-[![Release](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/release.yml/badge.svg)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/release.yml)
-[![Latest release](https://img.shields.io/github/v/release/Believe-SA/vault-cloudflare-secret-engine?sort=semver&logo=github)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/releases/latest)
-[![Go version](https://img.shields.io/github/go-mod/go-version/Believe-SA/vault-cloudflare-secret-engine?logo=go)](go.mod)
-[![Go Report Card](https://goreportcard.com/badge/github.com/kalw/vault-cloudflare-secret-engine)](https://goreportcard.com/report/github.com/kalw/vault-cloudflare-secret-engine)
+[![CI](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/actions/workflows/ci.yml/badge.svg)](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENCE.md)
 
-**Vault compatibility** — the compiled plugin is registered, mounted and exercised inside a real Vault server in CI:
+An [OpenBao](https://openbao.org) secrets engine that mints short-lived, permission-scoped Cloudflare API tokens (and optional derived R2 S3 credentials) on demand.
 
-| Vault | Status |
-|---|---|
-| 2.1.x | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Vault+2.1.1&label=2.1.1)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) |
-| 2.0.x | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Vault+2.0.4&label=2.0.4)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) |
-| 1.21.x | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Vault+1.21.4&label=1.21.4)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) |
-| latest GA | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Vault+latest&label=latest)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) |
+> **Upstream attribution**: This project is a fork of [Believe-SA/vault-cloudflare-secret-engine](https://github.com/Believe-SA/vault-cloudflare-secret-engine), Copyright (c) 2026 Regis Despres, licensed under the [BSD 3-Clause License](LICENCE.md) and imported at `v1.3.1` (`42cf5ec`). See [NOTICE](NOTICE) for a summary of modifications in this fork. This fork is **not affiliated with or endorsed by** Believe-SA or Regis Despres.
 
-**Platforms** — cross-compiled in CI:
+Key capabilities:
 
-| OS | amd64 | arm64 |
-|---|---|---|
-| ![linux](https://img.shields.io/badge/linux-FCC624?logo=linux&logoColor=black) | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Build+linux%2Famd64&label=amd64)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Build+linux%2Farm64&label=arm64)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) |
-| ![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white) | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Build+darwin%2Famd64&label=amd64)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Build+darwin%2Farm64&label=arm64)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) |
-| ![FreeBSD](https://img.shields.io/badge/FreeBSD-AB2B28?logo=freebsd&logoColor=white) | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Build+freebsd%2Famd64&label=amd64)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Build+freebsd%2Farm64&label=arm64)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) |
-| ![OpenBSD](https://img.shields.io/badge/OpenBSD-F2CA30?logo=openbsd&logoColor=black) | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Build+openbsd%2Famd64&label=amd64)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) | [![](https://img.shields.io/github/actions/workflow/status/Believe-SA/vault-cloudflare-secret-engine/ci.yml?job=Build+openbsd%2Farm64&label=arm64)](https://github.com/Believe-SA/vault-cloudflare-secret-engine/actions/workflows/ci.yml) |
+- Issues short-lived Cloudflare API tokens bound to OpenBao leases and revokes them automatically on expiry or explicit revocation
+- Supports both `account` and `user` token contexts
+- Supports the full Cloudflare token policy model (permission groups, resource scopes, client IP restrictions)
+- Optional S3-compatible Cloudflare R2 credentials derived from the minted token
+- Periodic and manual token tidying (`tidy`, `tidy/status`) to reclaim expired `obao-` tokens against Cloudflare's 500-token account quota
+- Standby forwarding (`ForwardPerformanceStandby`), WAL-backed parent token rotation (`config/rotate-root`), and unauthenticated `info` / Prometheus `metrics` endpoints
 
-A Vault secrets engine that issues short-lived Cloudflare API tokens on demand:
+## Install
 
-- Tokens are minted via the Cloudflare API and automatically revoked when the Vault lease expires
-- Supports both account-scoped and user-scoped token contexts
-- Full Cloudflare token policy model — permission groups, resource scopes, IP restrictions
-- Optional S3-compatible R2 credentials derived from the token, for R2's S3 API
-- Access gated by standard Vault ACLs
+**Supported OpenBao versions:** OpenBao **2.7.x and later** (2.5 and 2.6 are untested).
 
-## Install (pre-built binary)
+The plugin is built against `github.com/openbao/openbao/sdk/v2` and serves over `plugin.ServeMultiplex`. Releases publish multi-architecture (`linux/amd64`, `linux/arm64`) scratch OCI images at `ghcr.io/rknightion/openbao-plugin-secrets-cloudflare` as well as standalone binaries and `checksums.txt` on GitHub Releases.
 
-1. Download the asset matching your Vault server from the
-   [latest release](https://github.com/Believe-SA/vault-cloudflare-secret-engine/releases/latest),
-   e.g. `vault-cloudflare-secret-engine_<version>_linux_amd64`, together with
-   `checksums.txt`.
+### Declarative OCI Install (Recommended)
 
-2. Verify and install it into Vault's `plugin_directory` under the plugin's
-   command name:
+For OpenBao 2.7.x and later, configure declarative plugin download and registration in your OpenBao server configuration (`openbao.hcl`):
 
-   ```bash
+```hcl
+plugin_directory     = "/openbao/plugins"
+plugin_auto_download = true
+plugin_auto_register = true
+
+plugin "secret" "openbao-plugin-secrets-cloudflare" {
+  image       = "ghcr.io/rknightion/openbao-plugin-secrets-cloudflare:v0.1.0@sha256:<image-digest>"
+  version     = "v0.1.0"
+  binary_name = "openbao-plugin-secrets-cloudflare"
+  sha256sum   = "<binary sha256 from release checksums.txt>"
+}
+```
+
+Pin both the immutable OCI image digest (`@sha256:<image-digest>`) and `sha256sum` (the SHA-256 checksum of the extracted binary for your OS/architecture from `checksums.txt`), alongside `version` and `binary_name`. Ensure `plugin_directory` is writable by the OpenBao process.
+
+Once OpenBao starts, enable the secrets engine:
+
+```sh
+bao secrets enable -path=cloudflare openbao-plugin-secrets-cloudflare
+```
+
+### Manual Binary Install
+
+1. Download the release binary matching your host (for example `openbao-plugin-secrets-cloudflare_linux_amd64`) and `checksums.txt` from the GitHub release.
+2. Verify the checksum and install the binary into OpenBao's `plugin_directory`:
+
+   ```sh
    sha256sum --ignore-missing -c checksums.txt
-   install -m 0755 vault-cloudflare-secret-engine_<version>_linux_amd64 \
-     /etc/vault/plugins/vault-cloudflare-secret-engine
+   install -m 0755 openbao-plugin-secrets-cloudflare_linux_amd64 \
+       /openbao/plugins/openbao-plugin-secrets-cloudflare
    ```
 
-3. Register the plugin and enable the secrets engine (the plugin serves
-   multiplexed, which requires Vault ≥ 1.12):
+3. Register the plugin and enable the mount:
 
-   ```bash
-   SHASUM=$(sha256sum /etc/vault/plugins/vault-cloudflare-secret-engine | cut -d ' ' -f1)
-   vault write sys/plugins/catalog/vault-cloudflare-secret-engine \
-     sha_256="$SHASUM" command="vault-cloudflare-secret-engine"
-   vault secrets enable -path="cloudflare" -plugin-name="vault-cloudflare-secret-engine" plugin
+   ```sh
+   SHASUM=$(sha256sum /openbao/plugins/openbao-plugin-secrets-cloudflare | cut -d ' ' -f1)
+   bao plugin register \
+       -sha256="$SHASUM" \
+       -command="openbao-plugin-secrets-cloudflare" \
+       secret openbao-plugin-secrets-cloudflare
+   bao secrets enable -path=cloudflare openbao-plugin-secrets-cloudflare
    ```
 
-Check a binary's build metadata at any time with
-`vault-cloudflare-secret-engine --version`.
+Check a binary's embedded version and commit at any time with `openbao-plugin-secrets-cloudflare --version`.
 
-### Setup
+## Setup (`config`)
 
-1. Configure the backend with the parent credentials used to mint and revoke tokens.
+Configure the mount at `cloudflare/config` with parent credentials for the `account` context, the `user` context, or both:
 
-    The config holds a credential per **token context** — provide account
-    credentials, user credentials, or both. A role's `token_type` then selects
-    which one is used, and generation fails if the matching context is not
-    configured.
+```sh
+bao write cloudflare/config \
+    cloudflare_account_id="<32-hex-account-id>" \
+    cloudflare_api_token="<account-parent-token>" \
+    cloudflare_user_api_token="<user-parent-token>" \
+    ttl="1h" \
+    max_ttl="24h"
+```
 
-    ```text
-    $ vault write cloudflare/config \
-        cloudflare_account_id="<account-id>" \
-        cloudflare_api_token="<account-parent-token>" \
-        cloudflare_user_api_token="<user-parent-token>"
-    Success! Data written to: cloudflare/config
-    ```
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cloudflare_account_id` | string | `""` | 32-character lowercase hex Cloudflare account ID. Required together with `cloudflare_api_token`. |
+| `cloudflare_api_token` | string | `""` | Parent API token for `token_type=account` roles (needs `Account · API Tokens · Edit`). |
+| `cloudflare_user_api_token` | string | `""` | Parent API token for `token_type=user` roles (needs `User · API Tokens · Edit`). |
+| `ttl` | duration | `1h` | Default lease TTL for minted tokens. Must not exceed `max_ttl`. |
+| `max_ttl` | duration | `24h` | Maximum lease TTL for minted tokens and basis for the Cloudflare `expires_on` backstop (`max_ttl + 5m`). |
+| `disable_periodic_tidy` | bool | `false` | Disables the hourly background tidy pass. Manual writes to `tidy` still run. |
 
-    Configure both contexts as above, or just the one you need — set only
-    `cloudflare_account_id` + `cloudflare_api_token` for account tokens, or only
-    `cloudflare_user_api_token` for user tokens.
+At least one context (`cloudflare_account_id` + `cloudflare_api_token`, and/or `cloudflare_user_api_token`) must be configured.
 
-    | Field | Context | Cloudflare permission the parent token needs |
-    | --- | --- | --- |
-    | `cloudflare_account_id` + `cloudflare_api_token` | account | Account · API Tokens · Edit |
-    | `cloudflare_user_api_token` | user | User · API Tokens · Edit |
+- **Seal wrapping and redaction**: `config` is stored in seal-wrapped storage (`SealWrapStorage`), and reading `cloudflare/config` returns `***redacted***` for configured parent tokens (or `""` if unset) without disclosing token length or bytes.
+- **Strict field validation (breaking change from upstream)**: All write and update endpoints reject unknown request parameters with **HTTP 400** (`unknown field: ...`) rather than silently ignoring them with a warning.
 
-    At least one context must be configured (`cloudflare_account_id` and
-    `cloudflare_api_token` must be set together). Tokens are stored seal-wrapped
-    and never returned in plaintext. Optional `ttl` and `max_ttl` fields control
-    the lease duration of generated tokens (defaults: `1h` / `24h`).
+## Roles (`role/<name>`)
 
-### Roles
+Roles define the token context (`account` or `user`), Cloudflare `policies`, optional IP restrictions, R2 credential derivation, and lease TTL bounds:
 
-Tokens are generated from **roles**. A role defines two things:
-
-- **`token_type`** — the Cloudflare token context: `account` (default; service-tied,
-  survives an employee leaving) or `user` (tied to the individual that owns the
-  parent API token). Some permission groups and operations are only available in
-  one context or the other. The matching credential must be configured (see
-  Setup) — a `token_type=user` role fails unless `cloudflare_user_api_token` is
-  set, and likewise for the account context.
-- **`policies`** — a JSON array that maps 1:1 to Cloudflare's token policy model.
-  Each policy has an `effect` (`allow`/`deny`, default `allow`), a list of
-  `permission_groups`, and a `resources` map. This is where the token's ACL and
-  scope live.
-
-A role may also set **`r2_s3_credentials`** (default `false`) to have `creds`
-responses carry a derived R2 S3 keypair — see
-[R2 S3 credentials](#r2-s3-credentials).
-
-Permission groups may be referenced by `id` **or** by `name` — names are
-resolved against Cloudflare's live permission-group list when a token is
-generated.
-
-> 🔧 **[Policy builder](https://believe-sa.github.io/vault-cloudflare-secret-engine/)** —
-> a hosted page that generates the `policies` JSON and the `vault write` command
-> from pick-lists (permission groups, resource scopes). No install required.
-
-```text
-$ vault write cloudflare/role/dns-editor \
+```sh
+bao write cloudflare/role/dns-editor \
     token_type="account" \
     ttl="30m" \
+    max_ttl="2h" \
     policies='[
       {
         "effect": "allow",
         "permission_groups": [
-          {"name": "DNS Write"},
-          {"name": "Zone Read"}
+          {"id": "c8fed203ed3043cba015a93ad1616f1f"},
+          {"id": "4755a26eedb94da69e1066d98aa820be"}
         ],
         "resources": {
           "com.cloudflare.api.account.zone.<zone-id>": "*"
         }
       }
     ]'
-Success! Data written to: cloudflare/role/dns-editor
 ```
 
-The `resources` map accepts the full Cloudflare resource model, for example:
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `token_type` | string | `"account"` | Token context: `"account"` (service-tied) or `"user"` (user-owned). |
+| `account_id` | string | `""` | Optional 32-hex Cloudflare account ID override for `account`-context roles; defaults to `config`'s `cloudflare_account_id`. |
+| `policies` | JSON string | required | JSON array of Cloudflare policy objects (`effect`, `permission_groups`, `resources`). Unknown JSON keys are rejected. |
+| `request_ip_in` | comma-separated CIDRs/IPs | `[]` | Client-IP allow list (`condition.request_ip.in`). |
+| `request_ip_not_in` | comma-separated CIDRs/IPs | `[]` | Client-IP deny list (`condition.request_ip.not_in`). |
+| `r2_s3_credentials` | bool | `false` | When `true`, `creds/<name>` also returns derived R2 S3 credentials (`r2_access_key_id`, `r2_secret_access_key`, and `r2_endpoint` when an account ID is known). |
+| `ttl` | duration | backend `ttl` | Default lease TTL for tokens issued by this role. |
+| `max_ttl` | duration | backend `max_ttl` | Maximum lease TTL for tokens issued by this role. |
 
-| Intent                | `resources` value |
-| --------------------- | ----------------- |
-| A specific zone       | `{"com.cloudflare.api.account.zone.<zone-id>": "*"}` |
-| The whole account     | `{"com.cloudflare.api.account.<account-id>": "*"}` |
-| All zones in account  | `{"com.cloudflare.api.account.<account-id>": {"com.cloudflare.api.account.zone.*": "*"}}` |
-| A user                | `{"com.cloudflare.api.user.<user-id>": "*"}` |
+- **Prefer permission-group IDs over names**: Each `permission_groups` entry accepts `{"id": "..."}` or `{"name": "..."}`. Referencing groups by `id` is strongly recommended because it skips an extra `GET .../tokens/permission_groups` API call on every mint and avoids ambiguity errors when Cloudflare has multiple groups with the same display name. You can use the upstream project's hosted [Policy builder](https://believe-sa.github.io/vault-cloudflare-secret-engine/) (provided by Believe-SA / Regis Despres; produces `vault write` commands that translate directly to `bao write`) to look up group IDs and resource structures.
+- **Client IP restrictions**: Both `request_ip_in` and `request_ip_not_in` are validated at role write time and accept IPv4/IPv6 addresses or CIDRs:
 
-List and read roles with `vault list cloudflare/role` and
-`vault read cloudflare/role/dns-editor`.
+  ```sh
+  bao write cloudflare/role/dns-editor \
+      token_type="account" \
+      policies='[ ... ]' \
+      request_ip_in="192.0.2.0/24,2001:db8::/32" \
+      request_ip_not_in="198.51.100.7/32"
+  ```
 
-#### Restricting tokens by client IP
+- **Resource scope examples**:
 
-A role may also pin its tokens to client-IP ranges via Cloudflare's
-`condition.request_ip`. Both fields take comma-separated IPv4/IPv6 CIDRs:
+  | Scope | `resources` object |
+  | --- | --- |
+  | A specific zone | `{"com.cloudflare.api.account.zone.<zone-id>": "*"}` |
+  | A specific account | `{"com.cloudflare.api.account.<account-id>": "*"}` |
+  | All zones in an account | `{"com.cloudflare.api.account.<account-id>": {"com.cloudflare.api.account.zone.*": "*"}}` |
+  | A user | `{"com.cloudflare.api.user.<user-id>": "*"}` |
 
-```text
-$ vault write cloudflare/role/dns-editor \
-    token_type="account" \
-    policies='[ ... ]' \
-    request_ip_in="203.0.113.0/24,2001:db8::/32" \
-    request_ip_not_in="203.0.113.7/32"
+List, inspect, or delete roles with `bao list cloudflare/role`, `bao read cloudflare/role/<name>`, and `bao delete cloudflare/role/<name>`.
+
+## Usage (`creds/<name>`)
+
+Mint a token by reading `cloudflare/creds/<name>` (or writing with `bao write -f cloudflare/creds/<name>`; both operations forward from performance standby nodes via `ForwardPerformanceStandby`):
+
+```sh
+bao read cloudflare/creds/dns-editor
 ```
 
-`request_ip_in` is an allow list (the token only works from those addresses);
-`request_ip_not_in` is a deny list. Either or both may be set.
-
-### Usage
-
-After a role exists, read its credentials endpoint to mint a token:
+Example output:
 
 ```text
-$ vault read cloudflare/creds/dns-editor
 Key                Value
 ---                -----
 lease_id           cloudflare/creds/dns-editor/9f3c...
 lease_duration     30m
 lease_renewable    true
 role               dns-editor
-token              v1.0-d118a65cdfe314202cf969e1fb2e8afc-...
-token_id           ed17574386854bf78a67040be0a770b0
-token_name         vault-dns-editor-1718450000
+token              cfat_...
+token_id           <token-id>
+token_name         obao-dns-editor-1733497200-a1b2c3d4
 ```
 
-Each generated token is leased by Vault. When the lease expires or is revoked,
-the plugin deletes the token from Cloudflare. A Cloudflare-side expiry equal to
-the effective `max_ttl` is also set as a backstop in case Vault never revokes.
+- **Token naming**: Minted tokens are named `obao-<role>-<unix>-<8 hex>` (role truncated to 64 runes, followed by the Unix timestamp and 4 random bytes in hex, 89 characters maximum). The `obao-` prefix distinguishes tokens owned by this plugin during tidy passes.
+- **Lease lifecycle and backstop**: Each minted token is leased by OpenBao. Renewals (`bao lease renew <lease_id>`) stay capped by the effective `ttl` and `max_ttl` recorded at mint time. When the lease expires or is revoked (`bao lease revoke <lease_id>`), OpenBao deletes the token from Cloudflare (treating HTTP 404 as already revoked so leases never wedge). Cloudflare `expires_on` is set to `now + effective_max_ttl + 5m` as a backstop if OpenBao never revokes.
 
-Because generation is gated on `cloudflare/creds/<role>`, the standard Vault ACL
-system restricts which identities may use which roles.
+## R2 S3 Credentials
 
-### R2 S3 credentials
+Set `r2_s3_credentials=true` on a role whose `policies` grant R2 permissions to receive S3-compatible credentials alongside the API token:
 
-For roles whose policies grant R2 permissions, set `r2_s3_credentials=true` and
-the `creds` response additionally returns an S3-compatible keypair derived from
-the token, ready for R2's S3 API:
-
-```text
-$ vault write cloudflare/role/r2-objects \
-    token_type="account" \
-    r2_s3_credentials=true \
-    policies='[{"permission_groups":[{"name":"Workers R2 Storage Bucket Item Write"}],
-                "resources":{"com.cloudflare.api.account.<account-id>":"*"}}]'
-
-$ vault read cloudflare/creds/r2-objects
-Key                     Value
----                     -----
-token                   v1.0-...
-token_id                <id>
-r2_access_key_id        <id>                # = token_id
-r2_secret_access_key    <64-hex>            # = SHA-256(token value)
-r2_endpoint             https://<account-id>.r2.cloudflarestorage.com
-...
+```sh
+bao read cloudflare/creds/r2-objects
 ```
 
-Point any S3 client (region `auto`) at `r2_endpoint` with that keypair. The
-keypair is not a second secret: `r2_access_key_id` is the token's ID and
-`r2_secret_access_key` is the hex SHA-256 of the token value, which is
-Cloudflare's documented scheme for using an API token against the S3 API. So
-revoking the lease deletes the token and invalidates the keypair at the same
-time, and a renewal keeps the same keypair valid.
+The response includes:
 
-`r2_endpoint` is built from the account ID, taken from the role's token context
-and falling back to the configured `cloudflare_account_id`. It is omitted from
-the response when neither is available (a `token_type=user` role on a mount
-configured with only `cloudflare_user_api_token`) — the token and keypair are
-still returned, and the endpoint must then be supplied by the client.
+- `r2_access_key_id`: equal to `token_id`
+- `r2_secret_access_key`: lowercase hex `SHA-256(token)`
+- `r2_endpoint`: `https://<account-id>.r2.cloudflarestorage.com` (taken from role `account_id`, falling back to `config`'s `cloudflare_account_id`; omitted if neither is set, such as a `user` role with no `cloudflare_account_id` configured)
 
-The role's `policies` still decide what the credentials can do: the parent token
-must be able to grant an R2 permission group (e.g. *Workers R2 Storage Bucket
-Item Write*), and setting `r2_s3_credentials=true` on a role whose policies
-grant no R2 permission yields a keypair that R2 rejects.
+Because this keypair is derived directly from the API token using Cloudflare's documented R2 S3 scheme, revoking the OpenBao lease deletes the Cloudflare token and immediately invalidates the R2 credentials, while renewing the lease keeps the same keypair valid.
 
-### Rotating the parent token
+## Parent Token Rotation (`config/rotate-root`)
 
-The parent credential can be rotated in place so it is owned and rolled by
-Vault rather than being a static long-lived secret:
+Rotate the configured parent token's value in place so OpenBao owns the live secret:
 
-```text
-$ vault write -f cloudflare/config/rotate-root token_type=account
-Key         Value
----         -----
-rotated     true
-token_id    <parent-token-id>
-token_type  account
+```sh
+bao write -f cloudflare/config/rotate-root token_type=account
 ```
 
-This rolls the configured parent token's **value** via the Cloudflare API and
-stores the new value; the token's ID and permissions are unchanged, and the new
-value is never returned. Use `token_type=user` to rotate the user-context
-parent. Only a top-level token that holds *API Tokens · Write* can roll itself,
-which is exactly what the parent token needs to be — Cloudflare does not allow a
-token minted through the API to hold token-management permissions, so rotation
-preserves the existing token rather than creating a replacement.
+Use `token_type=user` to rotate `cloudflare_user_api_token`. The endpoint returns `rotated`, `token_id`, and `token_type` without exposing the new secret. Only a top-level parent token holding `API Tokens · Write` can roll its own value (Cloudflare forbids API-minted sub-tokens from holding token-management permissions).
 
-Rotation is guarded by a write-ahead log. The WAL entry is written **before**
-the roll — so a storage backend that cannot be written to aborts the rotation
-while the old value is still valid — and removed once the new value is
-persisted. If the process dies in between, Vault's rollback manager finds the
-entry, checks whether the stored credential still authenticates, and either
-reaps the entry (consistent state) or logs a CRITICAL message with the recovery
-procedure on every pass until a fresh parent token is written to the config —
-an interrupted rotation can therefore never fail silently.
+**WAL-backed recovery**: Before calling Cloudflare, the plugin writes a `rotate-root` write-ahead log (WAL) entry (`WALRollbackMinAge = 5m`), aborting before any mutation if storage is not writable. If OpenBao crashes after Cloudflare rolls the value and before storage persists it, `walRollback` checks whether the stored credential still authenticates; on HTTP 401 it retains the WAL entry and logs a `CRITICAL` error with recovery steps (mint a fresh top-level parent token in the Cloudflare dashboard and write it to `cloudflare/config`) on every rollback pass until resolved.
 
-## Security model
+## Tidy (`tidy`, `tidy/status`, Periodic Tidy)
 
-Read this before pointing the engine at a production account.
+Cloudflare enforces a **500-token** quota per account (and a **50-token** quota per user). Expired Cloudflare tokens remain in Cloudflare's token list and continue counting toward that quota until explicitly deleted. If an OpenBao lease is lost (for example after an ungraceful shutdown or after `config` deletion prior to mount disable), the token's `expires_on` backstop expires on Cloudflare, but the expired token stays listed until tidied.
 
-- **`role/*` write access equals the parent token's full authority.** A role's
-  `policies` are passed to Cloudflare as-is; the plugin does not cap them to a
-  subset. Anyone who can write a role can mint a token with any privilege the
-  parent token can grant, up to whole-account scope. Restrict write access to
-  `role/*` (and `config`) with Vault ACLs as tightly as you would the parent
-  token itself.
-- **Scope the parent token down.** The parent token's Cloudflare permissions are
-  the real privilege ceiling of the mount. Grant it only the permission groups
-  and resources that roles on this mount should ever hand out (plus
-  *API Tokens · Write* so it can mint, revoke, and rotate). Do not reuse a broad
-  account-admin token.
-- **One mount per trust boundary.** All roles on a mount share one parent
-  credential, so they share its reach. For separate tenants/accounts, use
-  separate mounts, each with a parent token scoped to just that tenant.
-- **Rotate the parent token** after seeding it (see above) and on a schedule, so
-  a leaked or operator-retained bootstrap value does not stay valid
-  indefinitely.
-- **The R2 keypair is not an extra secret boundary.** `r2_secret_access_key` is a
-  deterministic function of the token value, so anyone holding a token issued by
-  this engine can derive it whether or not the role opted in — and revoking the
-  lease is what invalidates both. Treat the keypair as the token itself.
+**Selection rules:** Tidy lists tokens across configured targets (the config account, any extra distinct `account_id`s on `account`-context roles, and the `user` context if configured) and deletes **only** tokens where:
 
-## Local Development
+1. `id` is non-empty,
+2. `name` starts with `obao-`, and
+3. `expires_on` is present (non-nil, non-zero) and strictly earlier than the start time of the tidy pass.
 
-### Build the code
+Tokens without `expires_on` or without the `obao-` prefix are **never** deleted.
 
-```bash
-docker build -t vault-plugin .
-docker run --rm -d --cap-add=IPC_LOCK -e 'VAULT_DEV_ROOT_TOKEN_ID=myroot' -e 'VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:1234' -p 1234:1234 vault-plugin
+- **Periodic tidy**: OpenBao invokes `PeriodicFunc` roughly once a minute on the **active node only**, triggering a tidy pass every **1 hour** (with a 10-minute pass timeout) unless `disable_periodic_tidy=true` is set in `config`.
+- **Manual tidy**: Trigger a pass on demand with `bao write -f cloudflare/tidy` (`ForwardPerformanceStandby: true`). Returns **HTTP 202** (`{"started": true}`) when launched asynchronously, or **HTTP 409** if a pass is already running.
+- **Tidy status**: Inspect the current state and last completed pass with `bao read cloudflare/tidy/status` (`ForwardPerformanceStandby: true`):
+
+  ```json
+  {
+    "running": false,
+    "last_pass": {
+      "started_at": "2026-12-06T15:00:00Z",
+      "finished_at": "2026-12-06T15:00:01Z",
+      "targets": [
+        {
+          "token_type": "account",
+          "listed": 12,
+          "matched": 3,
+          "deleted": 3,
+          "already_gone": 0,
+          "total_count": 12,
+          "error": ""
+        }
+      ]
+    }
+  }
+  ```
+
+  `last_pass` is `null` until the first pass finishes. Account IDs and parent tokens are never disclosed in `tidy/status` (any error strings are scrubbed).
+
+## Observability (`info`, `metrics`)
+
+Both `info` and `metrics` are registered in `PathsSpecial.Unauthenticated` so health checks and Prometheus scrapers can reach them without an OpenBao token:
+
+- **`GET /v1/<mount>/info`** (`bao read cloudflare/info`): returns `project_name` (`"openbao-plugin-secrets-cloudflare"`), `project_docs` (`"https://github.com/rknightion/openbao-plugin-secrets-cloudflare"`), `build_version` (release tag with `v` prefix, or `""` in dev builds), and `build_revision` (commit SHA, or `""` in dev builds).
+- **`GET /v1/<mount>/metrics`**: returns Prometheus text exposition format (`text/plain; version=0.0.4; charset=utf-8`), HTTP 200, exposing Go runtime collectors (`go_*`), process collectors (`process_*`), and 7 `openbao_cloudflare_*` metric families:
+
+  | Metric | Type | Labels | Description |
+  | --- | --- | --- | --- |
+  | `openbao_cloudflare_mint_total` | Counter | `token_type`, `outcome` | Dynamic token mint attempts (`success`, `rate_limited`, `error`) |
+  | `openbao_cloudflare_mint_duration_seconds` | Summary | `token_type` | Duration of successful mints (`0.5`, `0.9`, `0.99` quantiles) |
+  | `openbao_cloudflare_revoke_total` | Counter | `token_type`, `outcome` | Token revocations (`success`, `not_found`, `skipped_no_config`, `rate_limited`, `error`) |
+  | `openbao_cloudflare_rotate_root_total` | Counter | `token_type`, `outcome` | Root parent token rotations (`success`, `rate_limited`, `error`) |
+  | `openbao_cloudflare_tidy_runs_total` | Counter | `outcome` | Completed tidy passes (`success`, `rate_limited`, `error`) |
+  | `openbao_cloudflare_tidy_deleted_total` | Counter | `token_type` | Expired `obao-` tokens deleted or found already gone during tidy |
+  | `openbao_cloudflare_build_info` | Gauge | `version`, `revision`, `goversion` | Constant `1` carrying build metadata |
+
+Because the plugin serves multiplexed (`plugin.ServeMultiplex`), metrics are held in a single process-wide Prometheus registry per plugin OS process across all mounts and namespaces on a node. In HA deployments, scrape **every OpenBao node** rather than only scraping through a load balancer.
+
+## Security Summary
+
+Cloudflare allows a parent token with `Account API Tokens Write` to mint child tokens with permissions the parent itself does not hold, and expired tokens continue counting toward the 500-token account quota until deleted. Consequently, `role/*` writers hold near-account-root authority and should be isolated with OpenBao ACLs and rate-limit quotas. See [docs/security.md](docs/security.md) for the full threat model, live Cloudflare API probe results, example ACL policies, and quota configuration.
+
+## Development
+
+This repository uses [`just`](https://github.com/casey/just) as its task runner:
+
+```sh
+just setup              # install module dependencies, govulncheck, and goimports
+just check              # fmt-check, lint (incl. integration & acceptance build tags), verify-no-vault-sdk, audit, race-enabled unit tests
+just image              # cross-compile linux/amd64 binary and build scratch OCI Containerfile
+just test-integration   # run the OpenBao integration suite
 ```
 
-### Configure the local vault
+Live Cloudflare acceptance tests are gated behind `-tags acceptance` and `OPENBAO_ACC=1`:
 
-In a second terminal window...
+```sh
+export OPENBAO_ACC=1
+export CLOUDFLARE_ACCOUNT_ID="<32-hex-account-id>"
+export CLOUDFLARE_API_TOKEN="<account-parent-token>"
+# Optional:
+# export CLOUDFLARE_USER_API_TOKEN="<user-parent-token>"
+# export CLOUDFLARE_TEST_R2=1
+# export CLOUDFLARE_ROTATE_ROOT_DESTRUCTIVE=1   # rolls CLOUDFLARE_API_TOKEN in place; use a throwaway token only!
 
-```bash
-export VAULT_ADDR='http://0.0.0.0:1234'
-vault login myroot
-
-# The Docker image builds the plugin internally, so the SHA-256 must be taken
-# from the binary inside the container (Vault hashes that exact file). Hashing a
-# separately built host binary will fail with "checksums did not match".
-CID=$(docker ps -q --filter ancestor=vault-plugin | head -1)
-SHASUM=$(docker exec "$CID" sha256sum /vault/plugins/vault-cloudflare-secret-engine | cut -d ' ' -f1)
-
-vault write sys/plugins/catalog/vault-cloudflare-secret-engine sha_256="$SHASUM" command="vault-cloudflare-secret-engine"
-vault secrets enable -path="cloudflare" -plugin-name="vault-cloudflare-secret-engine" plugin
-
-# Configure either or both contexts. GitHub Actions secrets are write-only, so
-# reuse the same values locally (e.g. the $CF_* env vars you set them from).
-vault write cloudflare/config \
-  cloudflare_account_id="$CF_ACCOUNT" \
-  cloudflare_api_token="$CF_TOKEN" \
-  cloudflare_user_api_token="$CF_TOKEN_USER"
+go test -tags acceptance -run TestAcceptance -v ./...
 ```
-
-> Tip: `-dev-plugin-dir=/vault/plugins` on the dev server auto-registers plugins
-> and skips the manual `sha_256` registration entirely — handy for iterating.
-
-### Tests
-
-Unit tests run with no external dependencies:
-
-```bash
-make test        # or: go test ./...
-```
-
-Vault integration tests build the plugin, start a real `vault server -dev`,
-register it in the catalog (sha256 + version), mount it, and drive every
-endpoint against a fake Cloudflare API — version pinning and mismatch
-rejection, config redaction, permission-group name resolution, lease expiry
-and revocation deleting tokens, renewal caps, root rotation, multiplexed
-mounts, plugin reload, and mount-disable revoking everything. The plugin is
-pointed at the fake through the `CLOUDFLARE_API_BASE_URL` environment
-variable, injected per-plugin at catalog registration (the variable is
-operator-controlled — the same trust level as the plugin binary itself). The
-Vault binary is downloaded into `.tools/` and verified against HashiCorp's
-checksums:
-
-```bash
-make test-vault                        # latest GA Vault
-make test-vault VAULT_VERSION=2.0.4    # a specific release
-VAULT_BIN=$(which vault) go test ./integration -v   # your own binary
-```
-
-There is also an acceptance test that mints and revokes a real token against
-the live Cloudflare API. It is skipped unless `VAULT_ACC` is set:
-
-The test has two subtests, one per token context:
-
-```bash
-export VAULT_ACC=1
-export CLOUDFLARE_ACCOUNT_ID="<account-id>"
-
-# account-context case (token_type=account)
-export CLOUDFLARE_API_TOKEN="<parent-account-token>"   # needs "Account · API Tokens · Edit"
-# Optional: override the role's policies (defaults to a low-privilege
-# "Account Settings Read" policy scoped to the account).
-# export CLOUDFLARE_TEST_POLICIES='[{"effect":"allow","permission_groups":[{"name":"DNS Read"}],"resources":{"com.cloudflare.api.account.zone.<zone-id>":"*"}}]'
-
-# user-context case (token_type=user) — runs only when this is set
-export CLOUDFLARE_USER_API_TOKEN="<parent-user-token>"  # needs "User · API Tokens · Edit"
-# export CLOUDFLARE_USER_TEST_POLICIES='[...]'
-
-go test -run TestAcceptance -v
-```
-
-The `user` subtest is skipped unless `CLOUDFLARE_USER_API_TOKEN` is set. Both
-cases default to the same account-scoped policy, since account-scoped permission
-groups are valid in user-owned tokens.
-
-A separate acceptance test mints an R2-scoped token against the live Cloudflare
-API and checks the derived keypair. It needs R2 enabled
-on the account and a parent token that can grant an R2 storage write group, and
-is skipped unless `CLOUDFLARE_TEST_R2` is set:
-
-```bash
-export VAULT_ACC=1
-export CLOUDFLARE_TEST_R2=1
-export CLOUDFLARE_ACCOUNT_ID="<account-id>"
-export CLOUDFLARE_API_TOKEN="<parent-account-token>"
-
-go test -run TestAcceptance_R2Credentials -v
-```
-
-It asserts the shape and derivation of the returned keypair (it does not put
-objects in a bucket); use the credentials against a real bucket out-of-band to
-confirm R2 accepts them.
-
-### Releases
-
-Releases are automated. Every push to `main` is analyzed with
-[Conventional Commits](https://www.conventionalcommits.org/): the next
-[semver](https://semver.org/) is derived from the commit types since the last
-tag, the tag is created, and [GoReleaser](https://goreleaser.com) publishes the
-cross-compiled binaries and `checksums.txt` to a GitHub Release.
-
-| Commit prefix | Version bump |
-| --- | --- |
-| `fix:` | patch (`x.y.Z`) |
-| `feat:` | minor (`x.Y.0`) |
-| `feat!:` / `fix!:` / `BREAKING CHANGE:` footer | major (`X.0.0`) |
-| `docs:`, `chore:`, `ci:`, `refactor:`, `test:`, `style:` | no release |
-
-You can also cut a release at any specific version by pushing a `v*` tag
-directly (e.g. `git tag v1.0.0 && git push origin v1.0.0`) — that builds and
-publishes that exact tag. Use this to seed the first release; subsequent bumps
-then follow automatically from commit messages.

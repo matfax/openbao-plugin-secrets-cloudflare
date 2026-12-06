@@ -9,3 +9,9 @@ imported at v1.3.1 (commit 42cf5ec).
 
 Modifications:
 - Ported from the HashiCorp Vault SDK to the OpenBao SDK (github.com/openbao/openbao/sdk/v2).
+- Replaced upstream packaging with justfile, scratch OCI Containerfile, and OpenBao CI/release workflows.
+- Added standby forwarding (ForwardPerformanceStandby) on credential minting and tidy endpoints.
+- Added unknown request field validation (HTTP 400) on write paths.
+- Added obao- token naming, HTTP 429 Retry-After wait cap, and periodic/manual token tidying (tidy, tidy/status).
+- Added unauthenticated info and Prometheus metrics endpoints.
+- Ported integration tests to OpenBao (bao) and added OpenBao documentation and security model.
