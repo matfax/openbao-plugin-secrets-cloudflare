@@ -55,10 +55,48 @@ test filter="":
     go build ./...
     CGO_ENABLED=1 go test -race -coverprofile=coverage.out {{ if filter == "" { "./..." } else { "-run " + quote(filter) + " ./..." } }}
 
-# run the OpenBao integration suite (needs a service binary; stub until WP7)
+# renovate: datasource=github-releases depName=openbao/openbao
+bao_version := "2.7.3"
+
+# run the OpenBao integration suite against the pinned OpenBao release
 [group('check')]
-test-integration:
-    @echo "added in WP7"
+test-integration bao_version=bao_version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    os=$(uname -s | tr '[:upper:]' '[:lower:]')
+    case "$os" in
+        linux|darwin) ;;
+        *) echo "unsupported OS: $os" >&2; exit 1 ;;
+    esac
+    arch=$(uname -m)
+    case "$arch" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) echo "unsupported arch: $arch" >&2; exit 1 ;;
+    esac
+    version="{{ bao_version }}"
+    tools_dir="$(pwd)/.tools/openbao-${version}"
+    bao_bin="${tools_dir}/bao"
+    tarball="openbao_${version}_${os}_${arch}.tar.gz"
+    base_url="https://github.com/openbao/openbao/releases/download/v${version}"
+    if [[ ! -x "$bao_bin" ]]; then
+        mkdir -p "$tools_dir"
+        curl -fsSL "${base_url}/${tarball}" -o "${tools_dir}/${tarball}"
+        curl -fsSL "${base_url}/checksums.txt" -o "${tools_dir}/checksums.txt"
+        expected=$(grep -E "^[0-9a-f]{64}[[:space:]]+${tarball}$" "${tools_dir}/checksums.txt")
+        if [[ -z "$expected" ]]; then
+            echo "checksum entry not found for ${tarball}" >&2
+            exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$tools_dir" && printf '%s\n' "$expected" | sha256sum -c -)
+        else
+            (cd "$tools_dir" && printf '%s\n' "$expected" | shasum -a 256 -c -)
+        fi
+        tar -xzf "${tools_dir}/${tarball}" -C "$tools_dir" bao
+        chmod +x "$bao_bin"
+    fi
+    BAO_BIN="$bao_bin" go test -tags integration -count=1 -v ./integration
 
 # run the full local pull-request gate
 [group('check')]
@@ -71,6 +109,6 @@ image tag="openbao-plugin-secrets-cloudflare:dev":
     GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/openbao-plugin-secrets-cloudflare_linux_amd64 ./cmd/openbao-plugin-secrets-cloudflare
     docker buildx build --load --platform linux/amd64 -t {{ tag }} -f Containerfile .
 
-# run check plus image (Docker daemon, cross-compilation) and test-integration (service binary; stub until WP7)
+# run check plus image (Docker daemon, cross-compilation) and test-integration
 [group('check')]
 ci: check image test-integration

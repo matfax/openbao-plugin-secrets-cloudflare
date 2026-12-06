@@ -1,15 +1,15 @@
 //go:build integration
 
-// Package integration runs the compiled plugin inside a real Vault server.
+// Package integration runs the compiled plugin inside a real OpenBao server.
 //
-// The tests are skipped unless VAULT_BIN points at a Vault binary. They build
-// the plugin, start `vault server -dev` with a plugin directory, register the
+// The tests are skipped unless BAO_BIN points at an OpenBao binary. They build
+// the plugin, start `bao server -dev` with a plugin directory, register the
 // plugin in the catalog (sha256 + semver version, as an operator would), mount
 // it and drive every endpoint against a fake Cloudflare API, which the plugin
 // reaches through the CLOUDFLARE_API_BASE_URL environment variable injected at
 // catalog registration.
 //
-//	VAULT_BIN=$(which vault) go test ./integration -v
+//	BAO_BIN=$(which bao) go test -tags integration ./integration -v
 package integration
 
 import (
@@ -26,17 +26,22 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/openbao/openbao/api/v2"
+	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 )
 
 const (
-	pluginName    = "vault-cloudflare-secret-engine"
+	pluginName    = "openbao-plugin-secrets-cloudflare"
 	pluginVersion = "v1.2.3"
+	pluginCommit  = "deadbeef"
 	rootToken     = "root"
 	accountID     = "0123456789abcdef0123456789abcdef"
 
@@ -50,17 +55,26 @@ var (
 	rollPath   = regexp.MustCompile(`^/accounts/([0-9a-f]{32})/tokens/([0-9a-f]{32})/value$`)
 )
 
+type fakeToken struct {
+	ID        string
+	Name      string
+	Status    string
+	ExpiresOn *time.Time
+	Active    bool
+	Seeded    bool
+}
+
 // fakeCloudflare implements the token endpoints the engine uses: permission
-// group listing, verify, create, delete and value roll. It authenticates every
-// call against the current parent value and records created tokens so tests can
-// assert revocation.
+// group listing, verify, list, create, delete and value roll. It authenticates
+// every call against the current parent value and records tokens so tests can
+// assert revocation and tidy behavior.
 type fakeCloudflare struct {
 	*httptest.Server
 
 	mu          sync.Mutex
 	parentID    string
-	parentValue string          // current live parent token value
-	active      map[string]bool // minted token id -> not revoked yet
+	parentValue string                // current live parent token value
+	tokens      map[string]*fakeToken // token id -> state
 	nextID      int
 	lastCreate  map[string]any // body of the last create call
 }
@@ -71,7 +85,7 @@ func newFakeCloudflare(t *testing.T) *fakeCloudflare {
 	f := &fakeCloudflare{
 		parentID:    "ffffffffffffffffffffffffffffffff",
 		parentValue: "parent-secret-v1",
-		active:      map[string]bool{},
+		tokens:      map[string]*fakeToken{},
 	}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.Close)
@@ -111,6 +125,8 @@ func (f *fakeCloudflare) handle(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPut && rollPath.MatchString(r.URL.Path):
 		f.parentValue += "-rolled"
 		envelope(w, http.StatusOK, fmt.Sprintf("%q", f.parentValue))
+	case r.Method == http.MethodGet && tokensPath.MatchString(r.URL.Path):
+		f.handleListTokens(w, r)
 	case r.Method == http.MethodPost && tokensPath.MatchString(r.URL.Path):
 		body := map[string]any{}
 		raw, _ := io.ReadAll(r.Body)
@@ -118,30 +134,147 @@ func (f *fakeCloudflare) handle(w http.ResponseWriter, r *http.Request) {
 		f.lastCreate = body
 		f.nextID++
 		id := fmt.Sprintf("%032x", 0xabc0+f.nextID)
-		f.active[id] = true
+		name, _ := body["name"].(string)
+		var expiresOn *time.Time
+		if rawExp, ok := body["expires_on"].(string); ok && rawExp != "" {
+			if parsed, err := time.Parse(time.RFC3339, rawExp); err == nil {
+				u := parsed.UTC()
+				expiresOn = &u
+			}
+		}
+		f.tokens[id] = &fakeToken{
+			ID:        id,
+			Name:      name,
+			Status:    "active",
+			ExpiresOn: expiresOn,
+			Active:    true,
+		}
 		envelope(w, http.StatusCreated, fmt.Sprintf(
-			`{"id":%q,"name":%q,"value":"minted-%d"}`, id, body["name"], f.nextID))
+			`{"id":%q,"name":%q,"value":"minted-%d"}`, id, name, f.nextID))
 	case r.Method == http.MethodDelete && tokenPath.MatchString(r.URL.Path):
 		id := tokenPath.FindStringSubmatch(r.URL.Path)[2]
-		if !f.active[id] {
+		tok := f.tokens[id]
+		if tok == nil || !tok.Active {
 			envelope(w, http.StatusNotFound, "null")
 
 			return
 		}
-		f.active[id] = false
+		tok.Active = false
 		envelope(w, http.StatusOK, "null")
 	default:
 		envelope(w, http.StatusNotFound, "null")
 	}
 }
 
+func (f *fakeCloudflare) handleListTokens(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page := 1
+	if p, err := strconv.Atoi(q.Get("page")); err == nil && p > 0 {
+		page = p
+	}
+	perPage := 50
+	if pp, err := strconv.Atoi(q.Get("per_page")); err == nil && pp > 0 {
+		perPage = pp
+	}
+	includeExpired := q.Get("include_expired") == "true"
+	now := time.Now().UTC()
+
+	var matching []*fakeToken
+	for _, tok := range f.tokens {
+		if !tok.Active {
+			continue
+		}
+		if !includeExpired && tok.ExpiresOn != nil && !tok.ExpiresOn.IsZero() && tok.ExpiresOn.Before(now) {
+			continue
+		}
+		matching = append(matching, tok)
+	}
+	slices.SortFunc(matching, func(a, b *fakeToken) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	totalCount := len(matching)
+	totalPages := 0
+	if totalCount > 0 {
+		totalPages = (totalCount + perPage - 1) / perPage
+	}
+
+	start := (page - 1) * perPage
+	if start > totalCount {
+		start = totalCount
+	}
+	end := start + perPage
+	if end > totalCount {
+		end = totalCount
+	}
+
+	type tokenDTO struct {
+		ID        string     `json:"id"`
+		Name      string     `json:"name"`
+		Status    string     `json:"status"`
+		ExpiresOn *time.Time `json:"expires_on,omitempty"`
+	}
+	items := make([]tokenDTO, 0, end-start)
+	for _, tok := range matching[start:end] {
+		items = append(items, tokenDTO{
+			ID:        tok.ID,
+			Name:      tok.Name,
+			Status:    tok.Status,
+			ExpiresOn: tok.ExpiresOn,
+		})
+	}
+
+	payload := map[string]any{
+		"success": true,
+		"errors":  []any{},
+		"result":  items,
+		"result_info": map[string]int{
+			"page":        page,
+			"per_page":    perPage,
+			"count":       len(items),
+			"total_count": totalCount,
+			"total_pages": totalPages,
+		},
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (f *fakeCloudflare) seedToken(name string, expiresOn *time.Time) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.nextID++
+	id := fmt.Sprintf("%032x", 0xabc0+f.nextID)
+	status := "active"
+	var expCopy *time.Time
+	if expiresOn != nil {
+		u := expiresOn.UTC()
+		expCopy = &u
+		if u.Before(time.Now().UTC()) {
+			status = "expired"
+		}
+	}
+	f.tokens[id] = &fakeToken{
+		ID:        id,
+		Name:      name,
+		Status:    status,
+		ExpiresOn: expCopy,
+		Active:    true,
+		Seeded:    true,
+	}
+	return id
+}
+
+// activeCount returns the number of active leased (non-seeded) tokens.
 func (f *fakeCloudflare) activeCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	n := 0
-	for _, ok := range f.active {
-		if ok {
+	for _, tok := range f.tokens {
+		if tok.Active && !tok.Seeded {
 			n++
 		}
 	}
@@ -153,7 +286,8 @@ func (f *fakeCloudflare) isActive(id string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.active[id]
+	tok := f.tokens[id]
+	return tok != nil && tok.Active
 }
 
 func (f *fakeCloudflare) liveParent() string {
@@ -170,19 +304,21 @@ func (f *fakeCloudflare) last() map[string]any {
 	return f.lastCreate
 }
 
-// buildPlugin compiles the plugin with pluginVersion stamped in and returns the
-// plugin directory and the binary sha256.
+// buildPlugin compiles the plugin with pluginVersion and pluginCommit stamped in
+// and returns the plugin directory and the binary sha256.
 func buildPlugin(t *testing.T) (string, string) {
 	t.Helper()
 
-	dir, err := filepath.EvalSymlinks(t.TempDir()) // Vault rejects symlinked plugin dirs (macOS /var)
+	dir, err := filepath.EvalSymlinks(t.TempDir()) // OpenBao rejects symlinked plugin dirs (macOS /var)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	bin := filepath.Join(dir, pluginName)
+	ldflags := fmt.Sprintf("-X main.version=%s -X main.commit=%s",
+		strings.TrimPrefix(pluginVersion, "v"), pluginCommit)
 	cmd := exec.Command("go", "build", "-o", bin,
-		"-ldflags", "-X main.version="+strings.TrimPrefix(pluginVersion, "v"),
+		"-ldflags", ldflags,
 		"../cmd/openbao-plugin-secrets-cloudflare")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -211,30 +347,31 @@ func freeAddr(t *testing.T) string {
 	return addr
 }
 
-// startVault runs a dev server whose plugin_directory is pluginDir, without
+// startOpenBao runs a dev server whose plugin_directory is pluginDir, without
 // auto-registering anything so the test exercises the real catalog flow.
-func startVault(t *testing.T, vaultBin, pluginDir string) *api.Client {
+func startOpenBao(t *testing.T, baoBin, pluginDir string) (*api.Client, string) {
 	t.Helper()
 
-	cfg := filepath.Join(t.TempDir(), "vault.hcl")
+	cfg := filepath.Join(t.TempDir(), "bao.hcl")
 	if err := os.WriteFile(cfg, []byte(fmt.Sprintf("plugin_directory = %q\n", pluginDir)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	addr := freeAddr(t)
-	logFile, err := os.Create(filepath.Join(t.TempDir(), "vault.log"))
+	logFile, err := os.Create(filepath.Join(t.TempDir(), "bao.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(vaultBin, "server", "-dev",
+	cmd := exec.Command(baoBin, "server", "-dev",
 		"-dev-root-token-id="+rootToken,
 		"-dev-listen-address="+addr,
+		"-dev-no-store-token",
 		"-config="+cfg,
 		"-log-level=debug")
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	cmd.Env = append(os.Environ(), "VAULT_DISABLE_MLOCK=true", "SKIP_SETCAP=true")
+	cmd.Env = append(os.Environ(), "BAO_DISABLE_MLOCK=true", "SKIP_SETCAP=true")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +382,7 @@ func startVault(t *testing.T, vaultBin, pluginDir string) *api.Client {
 		_ = logFile.Close()
 		if t.Failed() {
 			logs, _ := os.ReadFile(logFile.Name())
-			t.Logf("vault server logs:\n%s", logs)
+			t.Logf("openbao server logs:\n%s", logs)
 		}
 	})
 
@@ -264,12 +401,12 @@ func startVault(t *testing.T, vaultBin, pluginDir string) *api.Client {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("vault dev server did not become ready")
+			t.Fatal("openbao dev server did not become ready")
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	return client
+	return client, conf.Address
 }
 
 func fatalIf(t *testing.T, err error, what string) {
@@ -280,19 +417,19 @@ func fatalIf(t *testing.T, err error, what string) {
 }
 
 //nolint:gocyclo,maintidx
-func TestVault(t *testing.T) {
-	vaultBin := os.Getenv("VAULT_BIN")
-	if vaultBin == "" {
-		t.Skip("VAULT_BIN not set; skipping Vault integration tests")
+func TestOpenBao(t *testing.T) {
+	baoBin := os.Getenv("BAO_BIN")
+	if baoBin == "" {
+		t.Skip("BAO_BIN not set; skipping OpenBao integration tests")
 	}
-	out, err := exec.Command(vaultBin, "version").CombinedOutput()
-	fatalIf(t, err, "vault version")
+	out, err := exec.Command(baoBin, "version").CombinedOutput()
+	fatalIf(t, err, "bao version")
 	t.Logf("running against %s", strings.TrimSpace(string(out)))
 
 	ctx := context.Background()
 	fake := newFakeCloudflare(t)
 	pluginDir, sha := buildPlugin(t)
-	client := startVault(t, vaultBin, pluginDir)
+	client, baoAddr := startOpenBao(t, baoBin, pluginDir)
 	sys := client.Sys()
 	logical := client.Logical()
 
@@ -314,6 +451,9 @@ func TestVault(t *testing.T) {
 		fatalIf(t, err, "plugin --version")
 		if !strings.Contains(string(out), strings.TrimPrefix(pluginVersion, "v")) {
 			t.Fatalf("--version output %q does not contain %s", out, pluginVersion)
+		}
+		if !strings.Contains(string(out), pluginCommit) {
+			t.Fatalf("--version output %q does not contain %s", out, pluginCommit)
 		}
 	})
 
@@ -421,6 +561,11 @@ func TestVault(t *testing.T) {
 		mintedID, _ = resp.Data["token_id"].(string)
 		if mintedID == "" || resp.Data["token"] == "" {
 			t.Fatalf("missing token data: %v", resp.Data)
+		}
+
+		createdName, _ := fake.last()["name"].(string)
+		if !strings.HasPrefix(createdName, "obao-") {
+			t.Fatalf("created token name %q does not have obao- prefix", createdName)
 		}
 
 		// The create request must carry resolved IDs only.
@@ -552,6 +697,133 @@ func TestVault(t *testing.T) {
 		for _, p := range []string{"/cloudflare/config", "/cloudflare/creds/{name}", "/cloudflare/config/rotate-root"} {
 			if _, ok := spec.Paths[p]; !ok {
 				t.Fatalf("openapi is missing %s", p)
+			}
+		}
+	})
+
+	t.Run("tidy deletes only expired obao- tokens", func(t *testing.T) {
+		now := time.Now().UTC()
+		past1 := now.Add(-2 * time.Hour)
+		past2 := now.Add(-1 * time.Hour)
+		future := now.Add(2 * time.Hour)
+
+		expiredObao1 := fake.seedToken("obao-expired-1", &past1)
+		expiredObao2 := fake.seedToken("obao-expired-2", &past2)
+		liveObao := fake.seedToken("obao-live-1", &future)
+		expiredOther := fake.seedToken("external-expired-1", &past1)
+
+		resp, err := logical.WriteWithContext(ctx, "cloudflare/tidy", nil)
+		fatalIf(t, err, "tidy start")
+		if resp == nil || resp.Data["started"] != true {
+			t.Fatalf("expected tidy started=true, got %+v", resp)
+		}
+
+		deadline := time.Now().Add(15 * time.Second)
+		var statusResp *api.Secret
+		for {
+			statusResp, err = logical.ReadWithContext(ctx, "cloudflare/tidy/status")
+			fatalIf(t, err, "tidy status")
+			running, _ := statusResp.Data["running"].(bool)
+			if !running && statusResp.Data["last_pass"] != nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("tidy pass did not finish in time: %+v", statusResp.Data)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+
+		if fake.isActive(expiredObao1) || fake.isActive(expiredObao2) {
+			t.Fatalf("expired obao- tokens were not deleted by tidy")
+		}
+		if !fake.isActive(liveObao) {
+			t.Fatalf("non-expired obao- token %s was deleted by tidy", liveObao)
+		}
+		if !fake.isActive(expiredOther) {
+			t.Fatalf("expired non-obao- token %s was deleted by tidy", expiredOther)
+		}
+	})
+
+	t.Run("info endpoint is unauthenticated and returns build metadata", func(t *testing.T) {
+		httpClient := &http.Client{Timeout: 5 * time.Second}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baoAddr+"/v1/cloudflare/info", nil)
+		fatalIf(t, err, "build info request")
+
+		res, err := httpClient.Do(req)
+		fatalIf(t, err, "GET info")
+		defer res.Body.Close()
+
+		if res.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(res.Body)
+			t.Fatalf("GET info status = %d, want 200: %s", res.StatusCode, body)
+		}
+
+		var envelope struct {
+			Data map[string]any `json:"data"`
+		}
+		fatalIf(t, json.NewDecoder(res.Body).Decode(&envelope), "decode info")
+		if envelope.Data["project_name"] != pluginName {
+			t.Fatalf("project_name = %v, want %q", envelope.Data["project_name"], pluginName)
+		}
+		if docs, _ := envelope.Data["project_docs"].(string); docs == "" {
+			t.Fatalf("project_docs is empty: %v", envelope.Data)
+		}
+		if envelope.Data["build_version"] != pluginVersion {
+			t.Fatalf("build_version = %v, want %q", envelope.Data["build_version"], pluginVersion)
+		}
+		if rev, _ := envelope.Data["build_revision"].(string); rev == "" {
+			t.Fatalf("build_revision is empty: %v", envelope.Data)
+		}
+	})
+
+	t.Run("metrics endpoint is unauthenticated and exposes Prometheus metrics without identifiers", func(t *testing.T) {
+		httpClient := &http.Client{Timeout: 5 * time.Second}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baoAddr+"/v1/cloudflare/metrics", nil)
+		fatalIf(t, err, "build metrics request")
+
+		res, err := httpClient.Do(req)
+		fatalIf(t, err, "GET metrics")
+		defer res.Body.Close()
+
+		if res.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(res.Body)
+			t.Fatalf("GET metrics status = %d, want 200: %s", res.StatusCode, body)
+		}
+
+		rawBody, err := io.ReadAll(res.Body)
+		fatalIf(t, err, "read metrics body")
+		body := string(rawBody)
+
+		parser := expfmt.NewTextParser(model.UTF8Validation)
+		families, err := parser.TextToMetricFamilies(strings.NewReader(body))
+		fatalIf(t, err, "parse prometheus metrics")
+
+		mf, ok := families["openbao_cloudflare_mint_total"]
+		if !ok {
+			t.Fatalf("missing openbao_cloudflare_mint_total metric family in:\n%s", body)
+		}
+		var mintSuccess float64
+		for _, m := range mf.GetMetric() {
+			var tokenType, outcome string
+			for _, lp := range m.GetLabel() {
+				switch lp.GetName() {
+				case "token_type":
+					tokenType = lp.GetValue()
+				case "outcome":
+					outcome = lp.GetValue()
+				}
+			}
+			if tokenType == "account" && outcome == "success" {
+				mintSuccess = m.GetCounter().GetValue()
+			}
+		}
+		if mintSuccess < 1 {
+			t.Fatalf("openbao_cloudflare_mint_total{token_type=\"account\",outcome=\"success\"} = %v, want >= 1", mintSuccess)
+		}
+
+		for _, forbidden := range []string{accountID, "role=", "dns", "short"} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("metrics response contains forbidden identifier %q", forbidden)
 			}
 		}
 	})
