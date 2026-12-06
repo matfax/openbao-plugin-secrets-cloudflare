@@ -41,7 +41,7 @@ plugin "secret" "openbao-plugin-secrets-cloudflare" {
 
 Pin both the immutable OCI image digest (`@sha256:<image-digest>`) and `sha256sum` (the SHA-256 checksum of the extracted binary for your OS/architecture from `checksums.txt`), alongside `version` and `binary_name`. Ensure `plugin_directory` is writable by the OpenBao process.
 
-On ARM64 hosts, OpenBao 2.7.x cannot resolve the `v0.1.0` image index (`no child with platform linux/arm64/v8 in index`), because that index lists `linux/arm64` without the `v8` variant. For `v0.1.0`, pin the digest of the `linux/arm64` platform manifest, which `docker buildx imagetools inspect <image>` lists, instead of the index digest. Releases after `v0.1.0` publish the variant, so the index digest works on ARM64.
+On ARM64 hosts, OpenBao 2.7.x cannot resolve the `v0.1.0` image index (`no child with platform linux/arm64/v8 in index`), because that index lists `linux/arm64` without the `v8` variant. For `v0.1.0`, pin the digest of the `linux/arm64` platform manifest, which `docker buildx imagetools inspect <image>` lists, instead of the index digest. Releases after `v0.1.0` publish the variant, so the index digest works on ARM64; `docker buildx imagetools inspect <image>` shows it as `linux/arm64/v8`.
 
 Once OpenBao starts, enable the secrets engine:
 
