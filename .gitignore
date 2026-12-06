@@ -1,0 +1,20 @@
+# Compiled plugin binary
+/vault-cloudflare-secret-engine
+/bin/
+
+# Go build/test artifacts
+*.test
+*.out
+
+# GoReleaser build output
+/dist/
+
+# Local test credentials (never commit real Cloudflare tokens)
+*.env
+cf-test.env
+
+# Generated at deploy time by the Pages workflow
+site/permission_groups.json
+
+# Vault binaries downloaded by `make test-vault`
+/.tools/
