@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // testAccountID is a syntactically valid (32-char lowercase hex) Cloudflare
@@ -18,9 +19,9 @@ func newTestBackend(t *testing.T) (logical.Backend, logical.Storage) {
 	storage := &logical.InmemStorage{}
 	conf := logical.TestBackendConfig()
 	conf.StorageView = storage
-	b, err := Factory(context.Background(), conf)
-	if err != nil {
-		t.Fatalf("factory: %v", err)
+	b := newBackend(newPluginMetrics(prometheus.NewRegistry()))
+	if err := b.Setup(context.Background(), conf); err != nil {
+		t.Fatalf("setup: %v", err)
 	}
 	return b, storage
 }
@@ -33,7 +34,7 @@ func newTestBackendWithAPI(t *testing.T, apiBaseURL string) (*cloudflareBackend,
 	storage := &logical.InmemStorage{}
 	conf := logical.TestBackendConfig()
 	conf.StorageView = storage
-	b := newBackend()
+	b := newBackend(newPluginMetrics(prometheus.NewRegistry()))
 	b.apiBaseURL = apiBaseURL
 	if err := b.Setup(context.Background(), conf); err != nil {
 		t.Fatalf("setup: %v", err)

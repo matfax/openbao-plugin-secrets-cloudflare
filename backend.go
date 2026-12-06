@@ -9,6 +9,7 @@ import (
 
 	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // PluginVersion is the running plugin version reported to OpenBao (shown by
@@ -22,7 +23,7 @@ var BuildRevision string
 // Factory returns a configured Cloudflare secrets backend. It is the entry
 // point referenced by the plugin's main package.
 func Factory(ctx context.Context, conf *logical.BackendConfig) (logical.Backend, error) {
-	b := newBackend()
+	b := newBackend(defaultPluginMetrics())
 	if err := b.Setup(ctx, conf); err != nil {
 		return nil, err
 	}
@@ -58,6 +59,9 @@ type cloudflareBackend struct {
 	tidyLastPass  *tidyPassResult
 	tidyCancel    context.CancelFunc
 	tidyDone      chan struct{}
+
+	// metrics holds the plugin-owned Prometheus collectors and gatherer.
+	metrics *pluginMetrics
 }
 
 // currentTime returns the current UTC time using the backend's clock.
@@ -78,11 +82,15 @@ func (b *cloudflareBackend) newClient(token string) *cloudflareClient {
 	return c
 }
 
-func newBackend() *cloudflareBackend {
+func newBackend(m *pluginMetrics) *cloudflareBackend {
+	if m == nil {
+		m = newPluginMetrics(prometheus.NewRegistry())
+	}
 	nowFn := time.Now
 	b := &cloudflareBackend{
 		now:           nowFn,
 		tidyLastStart: nowFn().UTC(),
+		metrics:       m,
 	}
 	if v := os.Getenv("CLOUDFLARE_API_BASE_URL"); v != "" {
 		b.apiBaseURL = v
@@ -98,6 +106,8 @@ func newBackend() *cloudflareBackend {
 				pathConfig(b),
 				pathConfigRotateRoot(b),
 				pathCreds(b),
+				pathInfo(b),
+				pathMetrics(b),
 			},
 		),
 		Secrets: []*framework.Secret{
@@ -105,6 +115,7 @@ func newBackend() *cloudflareBackend {
 		},
 		PathsSpecial: &logical.Paths{
 			SealWrapStorage: []string{configStoragePath},
+			Unauthenticated: []string{"info", "metrics"},
 		},
 		// Recovers interrupted root rotations (see walRotateRoot / walRollback).
 		WALRollback:       b.walRollback,

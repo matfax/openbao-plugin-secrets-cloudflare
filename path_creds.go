@@ -67,6 +67,16 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 		return logical.ErrorResponse("role %q does not exist", roleName), nil
 	}
 
+	tokenType := role.TokenType
+	if tokenType == "" {
+		tokenType = tokenTypeAccount
+	}
+	outcome := metricOutcomeError
+	start := time.Now()
+	defer func() {
+		b.metrics.observeMint(tokenType, outcome, time.Since(start))
+	}()
+
 	config, err := getConfig(ctx, req.Storage)
 	if err != nil {
 		return nil, err
@@ -122,6 +132,9 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 	if policiesNeedNameResolution(policies) {
 		groups, err = client.listPermissionGroups(ctx, scope)
 		if err != nil {
+			if isRateLimitedError(err) {
+				outcome = metricOutcomeRateLimited
+			}
 			return nil, fmt.Errorf("error listing cloudflare permission groups: %w", err)
 		}
 	}
@@ -162,6 +175,9 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 
 	token, err := client.createToken(ctx, scope, tokenReq)
 	if err != nil {
+		if isRateLimitedError(err) {
+			outcome = metricOutcomeRateLimited
+		}
 		return nil, fmt.Errorf("error creating cloudflare token: %w", err)
 	}
 	if token.ID == "" {
@@ -206,6 +222,7 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 		}
 	}
 
+	outcome = metricOutcomeSuccess
 	return resp, nil
 }
 

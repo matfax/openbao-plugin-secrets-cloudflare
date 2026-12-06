@@ -15,6 +15,7 @@ import (
 
 	"github.com/openbao/openbao/sdk/v2/helper/consts"
 	"github.com/openbao/openbao/sdk/v2/logical"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func newCredsTestBackend(t *testing.T, apiBaseURL string, storage logical.Storage, sys logical.SystemView) *cloudflareBackend {
@@ -24,7 +25,7 @@ func newCredsTestBackend(t *testing.T, apiBaseURL string, storage logical.Storag
 	if sys != nil {
 		conf.System = sys
 	}
-	b := newBackend()
+	b := newBackend(newPluginMetrics(prometheus.NewRegistry()))
 	b.apiBaseURL = apiBaseURL
 	if err := b.Setup(context.Background(), conf); err != nil {
 		t.Fatalf("setup: %v", err)

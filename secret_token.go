@@ -33,21 +33,37 @@ func secretToken(b *cloudflareBackend) *framework.Secret {
 // secretTokenRevoke deletes the Cloudflare token when its lease expires or is
 // explicitly revoked.
 func (b *cloudflareBackend) secretTokenRevoke(ctx context.Context, req *logical.Request, d *framework.FieldData) (*logical.Response, error) {
-	tokenID, ok := req.Secret.InternalData["token_id"].(string)
+	var internalData map[string]interface{}
+	if req.Secret != nil {
+		internalData = req.Secret.InternalData
+	}
+
+	scope := tokenScope{}
+	if v, ok := internalData["token_type"].(string); ok {
+		scope.Type = v
+	}
+	if v, ok := internalData["account_id"].(string); ok {
+		scope.AccountID = v
+	}
+
+	tokenType := scope.Type
+	if tokenType != tokenTypeUser {
+		tokenType = tokenTypeAccount
+	}
+
+	outcome := metricOutcomeError
+	defer func() {
+		b.metrics.incRevoke(tokenType, outcome)
+	}()
+
+	tokenID, ok := internalData["token_id"].(string)
 	if !ok || tokenID == "" {
 		// Corrupted or legacy lease with no token ID: there is nothing we can
 		// delete. Clear the lease rather than wedging it; any real token dies at
 		// its Cloudflare-side expires_on backstop.
+		outcome = metricOutcomeSkippedNoConfig
 		b.Logger().Warn("cloudflare token secret missing token_id; cannot revoke, relying on expiry backstop")
 		return nil, nil
-	}
-
-	scope := tokenScope{}
-	if v, ok := req.Secret.InternalData["token_type"].(string); ok {
-		scope.Type = v
-	}
-	if v, ok := req.Secret.InternalData["account_id"].(string); ok {
-		scope.AccountID = v
 	}
 
 	// Build the client from current config. If the backend was deconfigured or
@@ -60,17 +76,28 @@ func (b *cloudflareBackend) secretTokenRevoke(ctx context.Context, req *logical.
 		return nil, err
 	}
 	if config == nil {
+		outcome = metricOutcomeSkippedNoConfig
 		b.Logger().Warn("cloudflare backend not configured at revoke; relying on token expiry backstop", "token_id", tokenID)
 		return nil, nil
 	}
 	token, err := config.parentTokenFor(scope.Type)
 	if err != nil {
+		outcome = metricOutcomeSkippedNoConfig
 		b.Logger().Warn("parent credential no longer configured; cannot revoke, relying on token expiry backstop", "token_id", tokenID, "token_type", scope.Type)
 		return nil, nil
 	}
 
-	if _, err := b.newClient(token).deleteToken(ctx, scope, tokenID); err != nil {
+	found, err := b.newClient(token).deleteToken(ctx, scope, tokenID)
+	if err != nil {
+		if isRateLimitedError(err) {
+			outcome = metricOutcomeRateLimited
+		}
 		return nil, fmt.Errorf("error revoking cloudflare token %s: %w", tokenID, err)
+	}
+	if found {
+		outcome = metricOutcomeSuccess
+	} else {
+		outcome = metricOutcomeNotFound
 	}
 	b.Logger().Info("revoked cloudflare token", "token_id", tokenID, "token_type", scope.Type)
 	return nil, nil

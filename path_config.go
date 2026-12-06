@@ -324,6 +324,11 @@ func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logic
 		return logical.ErrorResponse("token_type must be %q or %q", tokenTypeAccount, tokenTypeUser), nil
 	}
 
+	outcome := metricOutcomeError
+	defer func() {
+		b.metrics.incRotateRoot(tokenType, outcome)
+	}()
+
 	config, err := getConfig(ctx, req.Storage)
 	if err != nil {
 		return nil, err
@@ -342,6 +347,9 @@ func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logic
 
 	tokenID, err := client.verifyToken(ctx, scope)
 	if err != nil {
+		if isRateLimitedError(err) {
+			outcome = metricOutcomeRateLimited
+		}
 		return nil, fmt.Errorf("verifying parent token before rotation: %w", err)
 	}
 
@@ -359,6 +367,9 @@ func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logic
 
 	newValue, err := client.rollToken(ctx, scope, tokenID)
 	if err != nil {
+		if isRateLimitedError(err) {
+			outcome = metricOutcomeRateLimited
+		}
 		// Nothing rolled; the WAL is stale. Best-effort cleanup (walRollback
 		// verifies and reaps it anyway if this delete fails).
 		_ = framework.DeleteWAL(ctx, req.Storage, walID)
@@ -398,6 +409,7 @@ func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logic
 	}
 	b.Logger().Info("rotated parent cloudflare token", "token_type", tokenType, "token_id", tokenID)
 
+	outcome = metricOutcomeSuccess
 	return &logical.Response{
 		Data: map[string]interface{}{
 			"token_type": tokenType,

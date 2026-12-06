@@ -45,6 +45,7 @@ type tidyTargetResult struct {
 	AlreadyGone int    `json:"already_gone"`
 	TotalCount  int    `json:"total_count"`
 	Error       string `json:"error"`
+	rateLimited bool
 }
 
 // tidyPassResult records the summary of the most recently completed tidy pass.
@@ -356,11 +357,27 @@ func (b *cloudflareBackend) runTidyPass(ctx context.Context, cancel context.Canc
 		FinishedAt: b.currentTime(),
 		Targets:    results,
 	}
+
+	runOutcome := metricOutcomeSuccess
+	for _, res := range results {
+		if res.rateLimited {
+			runOutcome = metricOutcomeRateLimited
+			break
+		}
+		if res.Error != "" {
+			runOutcome = metricOutcomeError
+		}
+	}
+	b.metrics.incTidyRun(runOutcome)
 }
 
 func (b *cloudflareBackend) tidyTarget(ctx context.Context, target tidyTarget, passStart time.Time) tidyTargetResult {
+	tokenType := target.scope.Type
+	if tokenType == "" {
+		tokenType = tokenTypeAccount
+	}
 	res := tidyTargetResult{
-		TokenType: target.scope.Type,
+		TokenType: tokenType,
 	}
 
 	client := b.newClient(target.parentToken)
@@ -380,6 +397,7 @@ func (b *cloudflareBackend) tidyTarget(ctx context.Context, target tidyTarget, p
 			} else {
 				res.TotalCount = res.Listed
 			}
+			res.rateLimited = isRateLimitedError(err)
 			res.Error = tidyErrorString(err, target)
 			return res
 		}
@@ -441,6 +459,7 @@ func (b *cloudflareBackend) tidyTarget(ctx context.Context, target tidyTarget, p
 	for _, tok := range matched {
 		found, err := client.deleteToken(ctx, target.scope, tok.ID)
 		if err != nil {
+			res.rateLimited = isRateLimitedError(err)
 			res.Error = tidyErrorString(err, target)
 			break
 		}
@@ -449,6 +468,7 @@ func (b *cloudflareBackend) tidyTarget(ctx context.Context, target tidyTarget, p
 		} else {
 			res.AlreadyGone++
 		}
+		b.metrics.incTidyDeleted(res.TokenType, 1)
 	}
 
 	return res
