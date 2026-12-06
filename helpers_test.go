@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hashicorp/vault/sdk/logical"
+	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
 // testAccountID is a syntactically valid (32-char lowercase hex) Cloudflare
@@ -39,4 +39,17 @@ func newTestBackendWithAPI(t *testing.T, apiBaseURL string) (*cloudflareBackend,
 		t.Fatalf("setup: %v", err)
 	}
 	return b, storage
+}
+
+func mustWrite(t *testing.T, ctx context.Context, b logical.Backend, s logical.Storage, path string, data map[string]interface{}) {
+	t.Helper()
+	resp, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.CreateOperation,
+		Path:      path,
+		Storage:   s,
+		Data:      data,
+	})
+	if err != nil || (resp != nil && resp.IsError()) {
+		t.Fatalf("write %s: err=%v resp=%v", path, err, resp)
+	}
 }

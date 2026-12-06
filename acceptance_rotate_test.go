@@ -1,3 +1,5 @@
+//go:build acceptance
+
 package cloudflaresecrets
 
 import (
@@ -5,7 +7,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/hashicorp/vault/sdk/logical"
+	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
 // TestAcceptance_RotateRoot validates config/rotate-root against the live
@@ -17,13 +19,13 @@ import (
 // its new value is only recoverable from Vault storage. Run it ONLY with a
 // throwaway token you are willing to discard.
 //
-// Requires: VAULT_ACC=1, CLOUDFLARE_ROTATE_ROOT_DESTRUCTIVE=1,
+// Requires: OPENBAO_ACC=1, CLOUDFLARE_ROTATE_ROOT_DESTRUCTIVE=1,
 // CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN (a top-level token holding
 // "API Tokens Write" — only such a token can roll itself; a token minted via the
 // API cannot, as Cloudflare forbids sub-tokens from managing tokens).
 func TestAcceptance_RotateRoot(t *testing.T) {
-	if os.Getenv("VAULT_ACC") == "" {
-		t.Skip("acceptance test; set VAULT_ACC=1 to run")
+	if os.Getenv("OPENBAO_ACC") == "" {
+		t.Skip("acceptance test; set OPENBAO_ACC=1 to run")
 	}
 	if os.Getenv("CLOUDFLARE_ROTATE_ROOT_DESTRUCTIVE") == "" {
 		t.Skip("destructive: rolls (and thus invalidates) CLOUDFLARE_API_TOKEN; set CLOUDFLARE_ROTATE_ROOT_DESTRUCTIVE=1 with a disposable token to run")

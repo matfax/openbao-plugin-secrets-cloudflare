@@ -1,0 +1,11 @@
+openbao-plugin-secrets-cloudflare
+
+Copyright 2026 Rob Knight
+
+This product includes software developed as part of Believe-SA/vault-cloudflare-secret-engine
+(https://github.com/Believe-SA/vault-cloudflare-secret-engine),
+Copyright (c) 2026 Regis Despres, licensed under the BSD 3-Clause License,
+imported at v1.3.1 (commit 42cf5ec).
+
+Modifications:
+- Ported from the HashiCorp Vault SDK to the OpenBao SDK (github.com/openbao/openbao/sdk/v2).

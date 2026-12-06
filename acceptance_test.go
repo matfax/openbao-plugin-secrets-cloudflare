@@ -1,3 +1,5 @@
+//go:build acceptance
+
 package cloudflaresecrets
 
 import (
@@ -6,16 +8,16 @@ import (
 	"os"
 	"testing"
 
-	"github.com/hashicorp/vault/sdk/logical"
+	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
 // TestAcceptance_TokenLifecycle exercises the full lifecycle against the live
 // Cloudflare API for each token context: configure the backend, create a role,
-// mint a token, revoke it, and confirm it is deleted. Skipped unless VAULT_ACC
+// mint a token, revoke it, and confirm it is deleted. Skipped unless OPENBAO_ACC
 // is set.
 //
 // Required environment:
-//   - VAULT_ACC=1
+//   - OPENBAO_ACC=1
 //   - CLOUDFLARE_ACCOUNT_ID    account that owns the generated tokens / resources
 //
 // Account-context case (token_type=account):
@@ -31,8 +33,8 @@ import (
 // permission groups are valid in user-owned tokens too, so the default works
 // for both contexts.
 func TestAcceptance_TokenLifecycle(t *testing.T) {
-	if os.Getenv("VAULT_ACC") == "" {
-		t.Skip("acceptance test; set VAULT_ACC=1 to run")
+	if os.Getenv("OPENBAO_ACC") == "" {
+		t.Skip("acceptance test; set OPENBAO_ACC=1 to run")
 	}
 
 	accountID := requireEnv(t, "CLOUDFLARE_ACCOUNT_ID")
@@ -146,17 +148,4 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
-}
-
-func mustWrite(t *testing.T, ctx context.Context, b logical.Backend, s logical.Storage, path string, data map[string]interface{}) {
-	t.Helper()
-	resp, err := b.HandleRequest(ctx, &logical.Request{
-		Operation: logical.CreateOperation,
-		Path:      path,
-		Storage:   s,
-		Data:      data,
-	})
-	if err != nil || (resp != nil && resp.IsError()) {
-		t.Fatalf("write %s: err=%v resp=%v", path, err, resp)
-	}
 }

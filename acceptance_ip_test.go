@@ -1,3 +1,5 @@
+//go:build acceptance
+
 package cloudflaresecrets
 
 import (
@@ -7,15 +9,15 @@ import (
 	"os"
 	"testing"
 
-	"github.com/hashicorp/vault/sdk/logical"
+	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
 // TestAcceptance_TokenIPRestriction mints an account-context token from a role
 // carrying request_ip_in/_not_in and confirms Cloudflare persisted the
-// condition.request_ip on the resulting token. Skipped unless VAULT_ACC is set.
+// condition.request_ip on the resulting token. Skipped unless OPENBAO_ACC is set.
 func TestAcceptance_TokenIPRestriction(t *testing.T) {
-	if os.Getenv("VAULT_ACC") == "" {
-		t.Skip("acceptance test; set VAULT_ACC=1 to run")
+	if os.Getenv("OPENBAO_ACC") == "" {
+		t.Skip("acceptance test; set OPENBAO_ACC=1 to run")
 	}
 	accountID := requireEnv(t, "CLOUDFLARE_ACCOUNT_ID")
 	apiToken := requireEnv(t, "CLOUDFLARE_API_TOKEN")

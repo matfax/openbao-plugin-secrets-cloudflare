@@ -1,5 +1,5 @@
 # Compiled plugin binary
-/vault-cloudflare-secret-engine
+/openbao-plugin-secrets-cloudflare
 /bin/
 
 # Go build/test artifacts
@@ -18,3 +18,6 @@ site/permission_groups.json
 
 # Vault binaries downloaded by `make test-vault`
 /.tools/
+
+# Local Codex workspace
+codex/

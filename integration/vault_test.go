@@ -1,3 +1,5 @@
+//go:build integration
+
 // Package integration runs the compiled plugin inside a real Vault server.
 //
 // The tests are skipped unless VAULT_BIN points at a Vault binary. They build
@@ -29,7 +31,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hashicorp/vault/api"
+	"github.com/openbao/openbao/api/v2"
 )
 
 const (
@@ -181,7 +183,7 @@ func buildPlugin(t *testing.T) (string, string) {
 	bin := filepath.Join(dir, pluginName)
 	cmd := exec.Command("go", "build", "-o", bin,
 		"-ldflags", "-X main.version="+strings.TrimPrefix(pluginVersion, "v"),
-		"../cmd/vault-cloudflare-secret-engine")
+		"../cmd/openbao-plugin-secrets-cloudflare")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("building plugin: %v\n%s", err, out)
@@ -295,16 +297,16 @@ func TestVault(t *testing.T) {
 	logical := client.Logical()
 
 	register := func(version string) error {
-		return sys.RegisterPluginWithContext(ctx, &api.RegisterPluginInput{
-			Name:    pluginName,
-			Type:    api.PluginTypeSecrets,
-			Command: pluginName,
-			SHA256:  sha,
-			Version: version,
+		_, err := logical.WriteWithContext(ctx, "sys/plugins/catalog/secret/"+pluginName, map[string]any{
+			"type":    "secret",
+			"command": pluginName,
+			"sha256":  sha,
+			"version": version,
 			// Point the plugin at the fake API; operator-controlled, injected
-			// into the plugin process by Vault.
-			Env: []string{"CLOUDFLARE_API_BASE_URL=" + fake.URL},
+			// into the plugin process by the server.
+			"env": []string{"CLOUDFLARE_API_BASE_URL=" + fake.URL},
 		})
+		return err
 	}
 
 	t.Run("binary reports its version", func(t *testing.T) {
@@ -338,7 +340,7 @@ func TestVault(t *testing.T) {
 			Config: api.MountConfigInput{PluginVersion: pluginVersion},
 		}), "mount")
 
-		m, err := sys.GetMountWithContext(ctx, "cloudflare")
+		m, err := sys.MountInfoWithContext(ctx, "cloudflare")
 		fatalIf(t, err, "get mount")
 		if m.RunningVersion != pluginVersion || m.RunningSha256 != sha {
 			t.Fatalf("mount running version/sha mismatch: %+v", m)

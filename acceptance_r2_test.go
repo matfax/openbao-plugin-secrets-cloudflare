@@ -1,3 +1,5 @@
+//go:build acceptance
+
 package cloudflaresecrets
 
 import (
@@ -8,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hashicorp/vault/sdk/logical"
+	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
 // TestAcceptance_R2Credentials mints an R2-scoped token through the backend
@@ -17,12 +19,12 @@ import (
 // add an S3 client dependency); the derived keypair has been confirmed to work
 // against a real R2 bucket out-of-band. [M11]
 //
-// Requires: VAULT_ACC=1, CLOUDFLARE_TEST_R2=1, CLOUDFLARE_ACCOUNT_ID,
+// Requires: OPENBAO_ACC=1, CLOUDFLARE_TEST_R2=1, CLOUDFLARE_ACCOUNT_ID,
 // CLOUDFLARE_API_TOKEN (holding a "Workers R2 Storage ... Write" group so it can
 // grant it), and R2 enabled on the account.
 func TestAcceptance_R2Credentials(t *testing.T) {
-	if os.Getenv("VAULT_ACC") == "" {
-		t.Skip("acceptance test; set VAULT_ACC=1 to run")
+	if os.Getenv("OPENBAO_ACC") == "" {
+		t.Skip("acceptance test; set OPENBAO_ACC=1 to run")
 	}
 	if os.Getenv("CLOUDFLARE_TEST_R2") == "" {
 		t.Skip("set CLOUDFLARE_TEST_R2=1 (with R2 enabled and an R2-capable parent token) to run")

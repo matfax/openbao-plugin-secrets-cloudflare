@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/hashicorp/vault/sdk/logical"
+	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
 func TestValidateAccountID(t *testing.T) {
@@ -39,7 +39,7 @@ func TestValidateIPRestrictions(t *testing.T) {
 	for _, bad := range [][]string{
 		{"203.0.113.0/33"}, // impossible mask
 		{"not-an-ip"},
-		{""},               // empty element (trailing comma)
+		{""},                    // empty element (trailing comma)
 		{"198.51.100.0/24", ""}, // one good, one empty -> must still reject
 	} {
 		if err := validateIPRestrictions("f", bad); err == nil {

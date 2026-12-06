@@ -7,14 +7,17 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hashicorp/vault/sdk/framework"
-	"github.com/hashicorp/vault/sdk/logical"
+	"github.com/openbao/openbao/sdk/v2/framework"
+	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
-// PluginVersion is the running plugin version reported to Vault (shown by
-// `vault plugin list` and used for pinning). It is set by the main package from
+// PluginVersion is the running plugin version reported to OpenBao (shown by
+// `bao plugin list` and used for pinning). It is set by the main package from
 // build-time metadata; empty means unversioned.
 var PluginVersion string
+
+// BuildRevision is the git commit revision embedded at build time.
+var BuildRevision string
 
 // Factory returns a configured Cloudflare secrets backend. It is the entry
 // point referenced by the plugin's main package.
