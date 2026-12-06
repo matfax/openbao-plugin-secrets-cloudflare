@@ -23,8 +23,14 @@ func pathCreds(b *cloudflareBackend) *framework.Path {
 			},
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
-			logical.ReadOperation:   &framework.PathOperation{Callback: b.pathCredsRead},
-			logical.UpdateOperation: &framework.PathOperation{Callback: b.pathCredsRead},
+			logical.ReadOperation: &framework.PathOperation{
+				Callback:                  b.pathCredsRead,
+				ForwardPerformanceStandby: true,
+			},
+			logical.UpdateOperation: &framework.PathOperation{
+				Callback:                  b.pathCredsRead,
+				ForwardPerformanceStandby: true,
+			},
 		},
 		HelpSynopsis:    "Generate a dynamic Cloudflare API token from a role.",
 		HelpDescription: "Mints a short-lived Cloudflare API token using the named role's token context and policies. The token is leased and revoked (deleted from Cloudflare) on expiry.",
