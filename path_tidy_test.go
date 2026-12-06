@@ -1215,4 +1215,11 @@ func TestTidyClosedPreventsNewPass(t *testing.T) {
 	if got := apiCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 API calls after Cleanup, got %d", got)
 	}
+	// No pass may have been left running or registered by the tick either.
+	b.tidyMu.Lock()
+	done := b.tidyDone
+	b.tidyMu.Unlock()
+	if done != nil {
+		t.Fatal("periodic tick after Cleanup started a tidy pass")
+	}
 }

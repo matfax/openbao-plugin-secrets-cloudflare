@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -15,7 +16,6 @@ import (
 	"time"
 
 	"github.com/openbao/openbao/sdk/v2/logical"
-	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
@@ -200,7 +200,8 @@ func TestMetricsEndpointFormatFamiliesAndRedaction(t *testing.T) {
 	if !hasGo {
 		t.Fatal("GET metrics missing go_* collectors")
 	}
-	if !hasProcess {
+	// The process collector only reports on Linux.
+	if runtime.GOOS == "linux" && !hasProcess {
 		t.Fatal("GET metrics missing process_* collectors")
 	}
 
@@ -236,6 +237,28 @@ func TestMetricsEndpointFormatFamiliesAndRedaction(t *testing.T) {
 
 	_, _, afterBody := scrapeMetricsRaw(t, b, storage)
 	afterText := string(afterBody)
+
+	// The mint above recorded one observation, so the summary must carry
+	// exactly the documented quantiles.
+	var mintDuration *dto.Metric
+	for _, m := range parseMetricsText(t, afterBody)["openbao_cloudflare_mint_duration_seconds"].GetMetric() {
+		if metricKey("", m.GetLabel()) == "{token_type=account}" {
+			mintDuration = m
+		}
+	}
+	if mintDuration == nil {
+		t.Fatal("mint_duration_seconds has no token_type=account series after a mint")
+	}
+	if got := mintDuration.GetSummary().GetSampleCount(); got != 1 {
+		t.Fatalf("mint_duration_seconds sample count = %d, want 1", got)
+	}
+	var gotQuantiles []float64
+	for _, q := range mintDuration.GetSummary().GetQuantile() {
+		gotQuantiles = append(gotQuantiles, q.GetQuantile())
+	}
+	if want := []float64{0.5, 0.9, 0.99}; !slices.Equal(gotQuantiles, want) {
+		t.Fatalf("mint_duration_seconds quantiles = %v, want %v", gotQuantiles, want)
+	}
 	forbidden := []string{
 		testAccountID,
 		"acct-role",
@@ -396,11 +419,7 @@ func TestMetricsOutcomeTableCreds(t *testing.T) {
 	})
 
 	// 8. Creds error due to missing user parent credential -> mint_total{user,error} +1.
-	mustWrite(t, ctx, b, &logical.InmemStorage{}, "config", map[string]any{
-		"cloudflare_account_id": testAccountID,
-		"cloudflare_api_token":  "only-acct",
-	})
-	// Overwrite config on our real storage to drop cloudflare_user_api_token.
+	// Delete the config so the user-token mint fails for want of parent credentials.
 	if _, err := b.HandleRequest(ctx, &logical.Request{
 		Operation: logical.DeleteOperation,
 		Path:      "config",
@@ -899,5 +918,4 @@ func TestNewBackendNilMetricsFallback(t *testing.T) {
 	if status != http.StatusOK || len(body) == 0 {
 		t.Fatalf("unexpected metrics response: status=%d len=%d", status, len(body))
 	}
-	_ = prometheus.NewRegistry()
 }
