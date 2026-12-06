@@ -12,6 +12,25 @@ import (
 	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
+const (
+	// tokenNamePrefix identifies Cloudflare API tokens minted by this plugin so
+	// periodic and manual tidy passes only touch tokens owned by OpenBao.
+	tokenNamePrefix = "obao-"
+
+	// maxTokenRoleNameLen caps the role-name portion of a Cloudflare token name
+	// so the full name ("obao-" + role + "-" + unix + "-" + 8 hex) stays within
+	// 89 characters even for long role names.
+	maxTokenRoleNameLen = 64
+)
+
+func formatTokenName(roleName string, now time.Time, suffix []byte) string {
+	role := roleName
+	if runes := []rune(role); len(runes) > maxTokenRoleNameLen {
+		role = string(runes[:maxTokenRoleNameLen])
+	}
+	return fmt.Sprintf("%s%s-%d-%s", tokenNamePrefix, role, now.Unix(), hex.EncodeToString(suffix))
+}
+
 func pathCreds(b *cloudflareBackend) *framework.Path {
 	return &framework.Path{
 		Pattern: "creds/" + framework.GenericNameRegex("name"),
@@ -128,10 +147,11 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 		return nil, fmt.Errorf("generating token name suffix: %w", err)
 	}
 
+	now := b.currentTime()
 	tokenReq := &createTokenRequest{
-		Name:      fmt.Sprintf("vault-%s-%d-%s", roleName, time.Now().Unix(), hex.EncodeToString(suffix)),
+		Name:      formatTokenName(roleName, now, suffix),
 		Policies:  policies,
-		ExpiresOn: time.Now().UTC().Add(backstop).Format(time.RFC3339),
+		ExpiresOn: now.Add(backstop).Format(time.RFC3339),
 	}
 	if len(role.RequestIPIn) > 0 || len(role.RequestIPNotIn) > 0 {
 		tokenReq.Condition = &tokenCondition{RequestIP: &requestIP{

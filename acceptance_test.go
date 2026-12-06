@@ -129,7 +129,7 @@ func runLifecycle(t *testing.T, accountID, parentToken, tokenType, policies stri
 	// deleteToken must treat as success rather than a hard error.
 	client := newCloudflareClient(parentToken)
 	scope := tokenScope{Type: tokenType, AccountID: accountID}
-	if err := client.deleteToken(ctx, scope, tokenID); err != nil {
+	if _, err := client.deleteToken(ctx, scope, tokenID); err != nil {
 		t.Fatalf("second delete of an already-revoked token must be idempotent, got: %v", err)
 	}
 }

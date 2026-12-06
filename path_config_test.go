@@ -114,3 +114,97 @@ func TestConfigReadMasksBothTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigDisablePeriodicTidy(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("default_false_and_toggle", func(t *testing.T) {
+		b, storage := newTestBackend(t)
+
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{
+			"cloudflare_account_id": testAccountID,
+			"cloudflare_api_token":  "parent-token",
+		})
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "config",
+			Storage:   storage,
+		})
+		if err != nil {
+			t.Fatalf("read config: %v", err)
+		}
+		v, ok := resp.Data["disable_periodic_tidy"].(bool)
+		if !ok || v {
+			t.Fatalf("disable_periodic_tidy = %#v (ok=%v), want false", resp.Data["disable_periodic_tidy"], ok)
+		}
+
+		// Update to true.
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data:      map[string]interface{}{"disable_periodic_tidy": true},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("update config: err=%v resp=%v", err, resp)
+		}
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "config",
+			Storage:   storage,
+		})
+		if err != nil {
+			t.Fatalf("read config after update: %v", err)
+		}
+		if v, _ := resp.Data["disable_periodic_tidy"].(bool); !v {
+			t.Fatalf("disable_periodic_tidy = %#v, want true", resp.Data["disable_periodic_tidy"])
+		}
+
+		// Partial update of unrelated field preserves disable_periodic_tidy=true.
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation,
+			Path:      "config",
+			Storage:   storage,
+			Data:      map[string]interface{}{"ttl": 120},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("update ttl: err=%v resp=%v", err, resp)
+		}
+		resp, err = b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "config",
+			Storage:   storage,
+		})
+		if err != nil {
+			t.Fatalf("read config after ttl update: %v", err)
+		}
+		if v, _ := resp.Data["disable_periodic_tidy"].(bool); !v {
+			t.Fatalf("disable_periodic_tidy was reset on unrelated update: %#v", resp.Data["disable_periodic_tidy"])
+		}
+	})
+
+	t.Run("legacy_stored_config_without_field_reads_false", func(t *testing.T) {
+		b, storage := newTestBackend(t)
+
+		legacyJSON := `{"cloudflare_account_id":"` + testAccountID + `","cloudflare_api_token":"parent-token","ttl":3600000000000,"max_ttl":86400000000000}`
+		if err := storage.Put(ctx, &logical.StorageEntry{
+			Key:   configStoragePath,
+			Value: []byte(legacyJSON),
+		}); err != nil {
+			t.Fatalf("put legacy config: %v", err)
+		}
+
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.ReadOperation,
+			Path:      "config",
+			Storage:   storage,
+		})
+		if err != nil {
+			t.Fatalf("read legacy config: %v", err)
+		}
+		v, ok := resp.Data["disable_periodic_tidy"].(bool)
+		if !ok || v {
+			t.Fatalf("legacy config disable_periodic_tidy = %#v (ok=%v), want false", resp.Data["disable_periodic_tidy"], ok)
+		}
+	})
+}

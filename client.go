@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -30,6 +32,14 @@ const (
 	// defaultRetryBackoff is the initial wait before the first retry; it
 	// doubles each subsequent attempt unless the server sends Retry-After.
 	defaultRetryBackoff = 250 * time.Millisecond
+
+	// maxRateLimitWait is the maximum Retry-After duration the client will wait
+	// before retrying an HTTP 429. Longer waits (such as a 300s lockout) return
+	// the 429 error immediately instead of stalling the caller.
+	maxRateLimitWait = 10 * time.Second
+
+	// listTokensPerPage is the page size requested when listing tokens.
+	listTokensPerPage = 50
 )
 
 // Token contexts. Cloudflare mints either account-owned tokens (tied to a
@@ -73,6 +83,9 @@ type cloudflareClient struct {
 	// retryBackoff is the initial backoff before the first retry. Zero means
 	// defaultRetryBackoff; tests set it small to stay fast.
 	retryBackoff time.Duration
+	// no429Retry disables retrying HTTP 429 responses when true (used by tidy
+	// passes so rate limits end the target's work immediately).
+	no429Retry bool
 }
 
 func newCloudflareClient(apiToken string) *cloudflareClient {
@@ -107,6 +120,11 @@ func (e *cfError) isNotFound() bool {
 	return e.StatusCode == http.StatusNotFound
 }
 
+// isRateLimited reports whether the error is an HTTP 429 rate-limit response.
+func (e *cfError) isRateLimited() bool {
+	return e.StatusCode == http.StatusTooManyRequests
+}
+
 // idempotent reports whether a request method is safe to retry after a
 // transient failure without risking a duplicate side effect. POST is excluded
 // because a lost response could hide a token that was actually created, and
@@ -123,17 +141,42 @@ func idempotent(method string) bool {
 	}
 }
 
-// retryAfterHeader parses a Retry-After header expressed as a number of
-// seconds. It ignores the HTTP-date form and any unparseable value.
-func retryAfterHeader(resp *http.Response) time.Duration {
-	v := resp.Header.Get("Retry-After")
+// parseRetryAfter parses a Retry-After header expressed either as non-negative
+// delay-seconds or as an HTTP-date.
+//   - present=false, ok=true when the header is absent or blank
+//   - present=true, ok=true with wait >= 0 when parsed validly
+//   - present=true, ok=false when present but unparseable or negative
+func parseRetryAfter(resp *http.Response, now time.Time) (wait time.Duration, present bool, ok bool) {
+	v := strings.TrimSpace(resp.Header.Get("Retry-After"))
 	if v == "" {
-		return 0
+		return 0, false, true
 	}
-	if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
-		return time.Duration(secs) * time.Second
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if secs < 0 {
+			return 0, true, false
+		}
+		if secs > math.MaxInt64/int64(time.Second) {
+			return math.MaxInt64, true, true
+		}
+		return time.Duration(secs) * time.Second, true, true
 	}
-	return 0
+	if t, err := http.ParseTime(v); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true, true
+	}
+	return 0, true, false
+}
+
+// resultInfo carries pagination metadata returned by Cloudflare list endpoints.
+type resultInfo struct {
+	Page       int `json:"page"`
+	PerPage    int `json:"per_page"`
+	Count      int `json:"count"`
+	TotalCount int `json:"total_count"`
+	TotalPages int `json:"total_pages"`
 }
 
 // cfAPIError mirrors a single entry of the Cloudflare "errors" array.
@@ -144,9 +187,10 @@ type cfAPIError struct {
 
 // cfResponse is the standard Cloudflare API envelope.
 type cfResponse struct {
-	Success bool            `json:"success"`
-	Errors  []cfAPIError    `json:"errors"`
-	Result  json.RawMessage `json:"result"`
+	Success    bool            `json:"success"`
+	Errors     []cfAPIError    `json:"errors"`
+	Result     json.RawMessage `json:"result"`
+	ResultInfo *resultInfo     `json:"result_info"`
 }
 
 // permissionGroup is a named bundle of permissions. In a policy only the ID is
@@ -193,16 +237,39 @@ type tokenResult struct {
 	Value string `json:"value"`
 }
 
+// tokenSummary is the subset of a listed Cloudflare token inspected by tidy.
+type tokenSummary struct {
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	Status    string     `json:"status"`
+	ExpiresOn *time.Time `json:"expires_on"`
+}
+
+type attemptResult struct {
+	status            int
+	retryAfter        time.Duration
+	retryAfterPresent bool
+	retryAfterOK      bool
+	resultInfo        *resultInfo
+}
+
 // do performs an authenticated request and unwraps the response envelope,
 // retrying transient failures (429 / 5xx / transport errors) with backoff.
 // Non-idempotent methods (POST) are not retried on ambiguous failures so a
 // lost response cannot cause a duplicate token to be minted.
 func (c *cloudflareClient) do(ctx context.Context, method, path string, body, out interface{}) error {
+	_, err := c.doWithResultInfo(ctx, method, path, body, out)
+	return err
+}
+
+// doWithResultInfo behaves like do and also returns the response's result_info
+// pagination block when present.
+func (c *cloudflareClient) doWithResultInfo(ctx context.Context, method, path string, body, out interface{}) (*resultInfo, error) {
 	var bodyBytes []byte
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		bodyBytes = b
 	}
@@ -211,7 +278,7 @@ func (c *cloudflareClient) do(ctx context.Context, method, path string, body, ou
 	if base == "" {
 		base = cloudflareAPIBase
 	}
-	url := base + path
+	reqURL := base + path
 
 	backoff := c.retryBackoff
 	if backoff <= 0 {
@@ -220,67 +287,91 @@ func (c *cloudflareClient) do(ctx context.Context, method, path string, body, ou
 
 	var lastErr error
 	for attempt := 0; ; attempt++ {
-		status, retryAfter, err := c.doOnce(ctx, method, url, bodyBytes, out)
+		res, err := c.doOnce(ctx, method, reqURL, bodyBytes, out)
 		if err == nil {
-			return nil
+			return res.resultInfo, nil
 		}
 		lastErr = err
 
 		// status == 0 indicates a transport error (no HTTP response).
-		transient := status == 0 || status == http.StatusTooManyRequests || status >= 500
-		allowRetry := status == http.StatusTooManyRequests || idempotent(method)
+		transient := res.status == 0 || res.status == http.StatusTooManyRequests || res.status >= 500
+		allowRetry := res.status == http.StatusTooManyRequests || idempotent(method)
 		if !transient || !allowRetry || attempt >= maxRetries {
-			return lastErr
+			return nil, lastErr
+		}
+
+		if res.status == http.StatusTooManyRequests {
+			if c.no429Retry {
+				return nil, lastErr
+			}
+			if res.retryAfterPresent && (!res.retryAfterOK || res.retryAfter > maxRateLimitWait) {
+				return nil, lastErr
+			}
 		}
 
 		wait := backoff
-		if retryAfter > 0 {
-			wait = retryAfter
+		if res.retryAfterPresent && res.retryAfterOK {
+			if res.status == http.StatusTooManyRequests || res.retryAfter > 0 {
+				wait = res.retryAfter
+			}
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(wait):
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		} else if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		backoff *= 2
 	}
 }
 
-// doOnce performs a single HTTP attempt. It returns the HTTP status code (0 on
-// a transport error), the server's Retry-After hint if any, and the error (nil
-// on success). On success it unmarshals the result into out.
-func (c *cloudflareClient) doOnce(ctx context.Context, method, url string, bodyBytes []byte, out interface{}) (int, time.Duration, error) {
+// doOnce performs a single HTTP attempt. It returns the attempt metadata
+// (HTTP status code, Retry-After parse result, and result_info on success) and
+// any error. On success it unmarshals the result into out.
+func (c *cloudflareClient) doOnce(ctx context.Context, method, reqURL string, bodyBytes []byte, out interface{}) (attemptResult, error) {
 	var reqBody io.Reader
 	if bodyBytes != nil {
 		reqBody = bytes.NewReader(bodyBytes)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, url, reqBody)
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, reqBody)
 	if err != nil {
-		return 0, 0, err
+		return attemptResult{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.apiToken)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, 0, err
+		return attemptResult{}, err
 	}
 	defer resp.Body.Close()
+
+	retryAfter, retryAfterPresent, retryAfterOK := parseRetryAfter(resp, time.Now())
+	res := attemptResult{
+		status:            resp.StatusCode,
+		retryAfter:        retryAfter,
+		retryAfterPresent: retryAfterPresent,
+		retryAfterOK:      retryAfterOK,
+	}
 
 	// Bound the read: token responses are tiny, and an unbounded body from a
 	// misbehaving endpoint must not exhaust Vault's memory.
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return resp.StatusCode, retryAfterHeader(resp), err
+		return res, err
 	}
 
 	var cfResp cfResponse
 	if err := json.Unmarshal(data, &cfResp); err != nil {
 		// The body is not the expected envelope. Do NOT echo it: token-endpoint
 		// responses can contain a freshly minted secret token value.
-		return resp.StatusCode, retryAfterHeader(resp),
-			fmt.Errorf("cloudflare: failed to parse response (status %d)", resp.StatusCode)
+		return res, fmt.Errorf("cloudflare: failed to parse response (status %d)", resp.StatusCode)
 	}
 
 	if !cfResp.Success {
@@ -289,22 +380,22 @@ func (c *cloudflareClient) doOnce(ctx context.Context, method, url string, bodyB
 			apiErr.Code = cfResp.Errors[0].Code
 			apiErr.Message = cfResp.Errors[0].Message
 		}
-		return resp.StatusCode, retryAfterHeader(resp), apiErr
+		return res, apiErr
 	}
 
 	// Guard against a non-2xx response that nonetheless claims success (e.g. a
 	// misbehaving proxy/cache): the HTTP layer's own signal must agree.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, retryAfterHeader(resp),
-			&cfError{StatusCode: resp.StatusCode, Message: "success=true on a non-2xx response"}
+		return res, &cfError{StatusCode: resp.StatusCode, Message: "success=true on a non-2xx response"}
 	}
 
 	if out != nil && len(cfResp.Result) > 0 {
 		if err := json.Unmarshal(cfResp.Result, out); err != nil {
-			return resp.StatusCode, 0, err
+			return res, err
 		}
 	}
-	return resp.StatusCode, 0, nil
+	res.resultInfo = cfResp.ResultInfo
+	return res, nil
 }
 
 // listPermissionGroups returns the permission groups available in a scope.
@@ -366,23 +457,44 @@ func (c *cloudflareClient) rollToken(ctx context.Context, scope tokenScope, toke
 	return newValue, nil
 }
 
+// listTokens returns a single page of tokens in the given scope, including
+// expired tokens so tidy can find and delete them.
+func (c *cloudflareClient) listTokens(ctx context.Context, scope tokenScope, page int) ([]tokenSummary, *resultInfo, error) {
+	base, err := scope.basePath()
+	if err != nil {
+		return nil, nil, err
+	}
+	path := fmt.Sprintf("%s/tokens?page=%d&per_page=%d&include_expired=true", base, page, listTokensPerPage)
+	var tokens []tokenSummary
+	info, err := c.doWithResultInfo(ctx, http.MethodGet, path, nil, &tokens)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tokens, info, nil
+}
+
 // deleteToken revokes a previously created token by ID in the given scope.
+// It returns (true, nil) when the token was deleted, (false, nil) when
+// Cloudflare returned 404 (already gone), and (false, err) on other errors.
 //
 // Revocation is idempotent: if the token is already gone (expired via the
 // Cloudflare-side expires_on backstop, deleted out-of-band, or a double
-// revoke), Cloudflare returns 404. That is treated as success so Vault can
+// revoke), Cloudflare returns 404. That is treated as success so OpenBao can
 // clear the lease, instead of the revocation failing forever and wedging the
-// lease in Vault's retry queue.
-func (c *cloudflareClient) deleteToken(ctx context.Context, scope tokenScope, tokenID string) error {
+// lease in the retry queue.
+func (c *cloudflareClient) deleteToken(ctx context.Context, scope tokenScope, tokenID string) (bool, error) {
 	base, err := scope.basePath()
 	if err != nil {
-		return err
+		return false, err
 	}
 	err = c.do(ctx, http.MethodDelete, base+"/tokens/"+url.PathEscape(tokenID), nil, nil)
+	if err == nil {
+		return true, nil
+	}
 
 	var apiErr *cfError
 	if errors.As(err, &apiErr) && apiErr.isNotFound() {
-		return nil
+		return false, nil
 	}
-	return err
+	return false, err
 }

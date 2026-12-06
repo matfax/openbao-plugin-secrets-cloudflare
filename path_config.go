@@ -32,11 +32,12 @@ const (
 // credentials for the account context, the user context, or both; a role's
 // token_type selects which credential is used.
 type cloudflareConfig struct {
-	AccountID    string        `json:"cloudflare_account_id"`
-	APIToken     string        `json:"cloudflare_api_token"`
-	UserAPIToken string        `json:"cloudflare_user_api_token"`
-	TTL          time.Duration `json:"ttl"`
-	MaxTTL       time.Duration `json:"max_ttl"`
+	AccountID           string        `json:"cloudflare_account_id"`
+	APIToken            string        `json:"cloudflare_api_token"`
+	UserAPIToken        string        `json:"cloudflare_user_api_token"`
+	TTL                 time.Duration `json:"ttl"`
+	MaxTTL              time.Duration `json:"max_ttl"`
+	DisablePeriodicTidy bool          `json:"disable_periodic_tidy"`
 }
 
 // parentTokenFor returns the configured parent API token for a token context,
@@ -93,6 +94,10 @@ func pathConfig(b *cloudflareBackend) *framework.Path {
 				Type:        framework.TypeDurationSecond,
 				Description: "Maximum lease TTL for generated tokens. Also used as the Cloudflare-side expiry backstop. Defaults to 24h.",
 			},
+			"disable_periodic_tidy": {
+				Type:        framework.TypeBool,
+				Description: "Disable the periodic hourly tidy pass that deletes expired obao- tokens. Manual writes to tidy still run. Defaults to false.",
+			},
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.ReadOperation:   &framework.PathOperation{Callback: b.pathConfigRead},
@@ -130,6 +135,7 @@ func (b *cloudflareBackend) pathConfigRead(ctx context.Context, req *logical.Req
 			"cloudflare_user_api_token": maskToken(config.UserAPIToken),
 			"ttl":                       int64(config.TTL.Seconds()),
 			"max_ttl":                   int64(config.MaxTTL.Seconds()),
+			"disable_periodic_tidy":     config.DisablePeriodicTidy,
 		},
 	}, nil
 }
@@ -170,6 +176,9 @@ func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Re
 		config.MaxTTL = time.Duration(v.(int)) * time.Second
 	} else if createOperation {
 		config.MaxTTL = defaultMax
+	}
+	if v, ok := d.GetOk("disable_periodic_tidy"); ok {
+		config.DisablePeriodicTidy = v.(bool)
 	}
 	if config.MaxTTL > 0 && config.TTL > config.MaxTTL {
 		return logical.ErrorResponse("ttl cannot exceed max_ttl"), nil

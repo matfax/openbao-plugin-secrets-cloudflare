@@ -135,6 +135,22 @@ func TestUnknownFieldsRejected(t *testing.T) {
 				}
 			},
 		},
+		{
+			name:      "tidy_update",
+			op:        logical.UpdateOperation,
+			path:      "tidy",
+			validData: map[string]interface{}{},
+			setup: func(t *testing.T, ctx context.Context, b logical.Backend, s logical.Storage) {
+				mustWrite(t, ctx, b, s, "config", map[string]interface{}{
+					"cloudflare_account_id": testAccountID,
+					"cloudflare_api_token":  "parent-token",
+				})
+			},
+			checkResp: func(t *testing.T, resp *logical.Response) {
+				t.Helper()
+				assertTidyAcceptedResponse(t, resp)
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -150,7 +166,9 @@ func TestUnknownFieldsRejected(t *testing.T) {
 					case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/tokens/tok-root/value"):
 						writeEnvelope(w, http.StatusOK, `{"success":true,"result":"new-parent-token"}`)
 					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens"):
-						writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-1","value":"minted-val","name":"vault-test-role"}}`)
+						writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-1","value":"minted-val","name":"obao-test-role"}}`)
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens"):
+						writeEnvelope(w, http.StatusOK, `{"success":true,"result":[],"result_info":{"page":1,"per_page":50,"count":0,"total_count":0,"total_pages":1}}`)
 					default:
 						writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"not found"}]}`)
 					}
@@ -158,6 +176,7 @@ func TestUnknownFieldsRejected(t *testing.T) {
 				t.Cleanup(srv.Close)
 
 				b, storage := newTestBackendWithAPI(t, srv.URL)
+				t.Cleanup(func() { b.Cleanup(context.Background()) })
 				if tc.setup != nil {
 					tc.setup(t, context.Background(), b, storage)
 				}
@@ -230,7 +249,7 @@ func TestRoleAndCredsPathParamNotRejected(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens") {
-			writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-1","value":"minted-val","name":"vault-path-role"}}`)
+			writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-1","value":"minted-val","name":"obao-path-role"}}`)
 			return
 		}
 		writeEnvelope(w, http.StatusNotFound, `{"success":false,"errors":[{"code":1,"message":"not found"}]}`)

@@ -69,7 +69,7 @@ func (b *cloudflareBackend) secretTokenRevoke(ctx context.Context, req *logical.
 		return nil, nil
 	}
 
-	if err := b.newClient(token).deleteToken(ctx, scope, tokenID); err != nil {
+	if _, err := b.newClient(token).deleteToken(ctx, scope, tokenID); err != nil {
 		return nil, fmt.Errorf("error revoking cloudflare token %s: %w", tokenID, err)
 	}
 	b.Logger().Info("revoked cloudflare token", "token_id", tokenID, "token_type", scope.Type)

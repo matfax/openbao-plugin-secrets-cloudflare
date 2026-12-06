@@ -46,6 +46,26 @@ type cloudflareBackend struct {
 	// suites can point it at a mock. The environment is operator-controlled -
 	// the same trust level as the plugin binary itself.
 	apiBaseURL string
+	// now returns the current wall-clock time; unit tests override it for
+	// deterministic periodic-tidy and expiry checks.
+	now func() time.Time
+
+	// Tidy pass state (active node only; guarded by tidyMu).
+	tidyMu        sync.Mutex
+	tidyClosed    bool
+	tidyRunning   bool
+	tidyLastStart time.Time
+	tidyLastPass  *tidyPassResult
+	tidyCancel    context.CancelFunc
+	tidyDone      chan struct{}
+}
+
+// currentTime returns the current UTC time using the backend's clock.
+func (b *cloudflareBackend) currentTime() time.Time {
+	if b.now != nil {
+		return b.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // newClient builds a Cloudflare client for a parent token, applying the
@@ -59,7 +79,11 @@ func (b *cloudflareBackend) newClient(token string) *cloudflareClient {
 }
 
 func newBackend() *cloudflareBackend {
-	b := &cloudflareBackend{}
+	nowFn := time.Now
+	b := &cloudflareBackend{
+		now:           nowFn,
+		tidyLastStart: nowFn().UTC(),
+	}
 	if v := os.Getenv("CLOUDFLARE_API_BASE_URL"); v != "" {
 		b.apiBaseURL = v
 	}
@@ -69,6 +93,7 @@ func newBackend() *cloudflareBackend {
 		BackendType: logical.TypeLogical,
 		Paths: framework.PathAppend(
 			pathRole(b),
+			pathTidy(b),
 			[]*framework.Path{
 				pathConfig(b),
 				pathConfigRotateRoot(b),
@@ -84,6 +109,9 @@ func newBackend() *cloudflareBackend {
 		// Recovers interrupted root rotations (see walRotateRoot / walRollback).
 		WALRollback:       b.walRollback,
 		WALRollbackMinAge: 5 * time.Minute,
+		// Runs about once a minute on the active node to trigger hourly tidy passes.
+		PeriodicFunc: b.periodicFunc,
+		Clean:        b.clean,
 	}
 	if PluginVersion != "" {
 		b.Backend.RunningVersion = PluginVersion
