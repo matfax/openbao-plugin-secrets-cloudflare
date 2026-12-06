@@ -85,8 +85,8 @@ func pathRole(b *cloudflareBackend) []*framework.Path {
 			},
 			Operations: map[logical.Operation]framework.OperationHandler{
 				logical.ReadOperation:   &framework.PathOperation{Callback: b.pathRolesRead},
-				logical.CreateOperation: &framework.PathOperation{Callback: b.pathRolesWrite},
-				logical.UpdateOperation: &framework.PathOperation{Callback: b.pathRolesWrite},
+				logical.CreateOperation: &framework.PathOperation{Callback: withFieldValidator(b.pathRolesWrite)},
+				logical.UpdateOperation: &framework.PathOperation{Callback: withFieldValidator(b.pathRolesWrite)},
 				logical.DeleteOperation: &framework.PathOperation{Callback: b.pathRolesDelete},
 			},
 			ExistenceCheck:  b.pathRoleExistenceCheck,

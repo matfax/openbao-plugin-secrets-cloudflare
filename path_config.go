@@ -96,8 +96,8 @@ func pathConfig(b *cloudflareBackend) *framework.Path {
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
 			logical.ReadOperation:   &framework.PathOperation{Callback: b.pathConfigRead},
-			logical.CreateOperation: &framework.PathOperation{Callback: b.pathConfigWrite},
-			logical.UpdateOperation: &framework.PathOperation{Callback: b.pathConfigWrite},
+			logical.CreateOperation: &framework.PathOperation{Callback: withFieldValidator(b.pathConfigWrite)},
+			logical.UpdateOperation: &framework.PathOperation{Callback: withFieldValidator(b.pathConfigWrite)},
 			logical.DeleteOperation: &framework.PathOperation{Callback: b.pathConfigDelete},
 		},
 		ExistenceCheck:  b.pathConfigExistenceCheck,
@@ -292,7 +292,7 @@ func pathConfigRotateRoot(b *cloudflareBackend) *framework.Path {
 			},
 		},
 		Operations: map[logical.Operation]framework.OperationHandler{
-			logical.UpdateOperation: &framework.PathOperation{Callback: b.pathConfigRotateRoot},
+			logical.UpdateOperation: &framework.PathOperation{Callback: withFieldValidator(b.pathConfigRotateRoot)},
 		},
 		HelpSynopsis: "Rotate a parent Cloudflare API token in place.",
 		HelpDescription: `Rolls the configured parent token's value via the Cloudflare API and
