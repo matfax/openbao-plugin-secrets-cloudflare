@@ -1,0 +1,46 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+    # Fleet CI review (release-skip-deps): a push that only moves CI config (hub pins, Renovate
+    # config) has nothing to release. A release commit always changes CHANGELOG.md, so it is never filtered.
+    paths-ignore:
+      - ".github/**"
+      - "renovate.json"
+      - "renovate.json5"
+      - ".renovaterc"
+      - ".renovaterc.json"
+      - ".renovaterc.json5"
+
+permissions:
+  contents: read
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write # exchanged for a tailnet identity and an OpenBao token
+    steps:
+      # Mints a short-lived token scoped to this repository alone via the token
+      # broker, so no durable PAT needs to be stored in repository secrets.
+      #
+      # AVAILABILITY: releases depend on the token broker being reachable. A
+      # failure here is infrastructure, not the commit.
+      - name: Mint a scoped release token
+        id: tok
+        uses: rknightion/.github/.github/actions/broker-token@bb517b707face85c62feee79104c88b64bf2bdc5 # v1.44.0
+        with:
+          permission-set: release-please-openbao-plugin-secrets-cloudflare
+          tailscale-client-id: ${{ secrets.TS_WIF_CLIENT_ID }}
+          tailscale-audience: ${{ secrets.TS_WIF_AUDIENCE }}
+
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        id: release
+        with:
+          token: ${{ steps.tok.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

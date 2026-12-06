@@ -6,17 +6,14 @@
 *.test
 *.out
 
-# GoReleaser build output
+# Build output for just image
 /dist/
 
 # Local test credentials (never commit real Cloudflare tokens)
 *.env
 cf-test.env
 
-# Generated at deploy time by the Pages workflow
-site/permission_groups.json
-
-# Vault binaries downloaded by `make test-vault`
+# OpenBao binaries downloaded by just test-integration
 /.tools/
 
 # Local Codex workspace

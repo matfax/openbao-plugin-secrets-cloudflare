@@ -1,6 +1,6 @@
 module github.com/rknightion/openbao-plugin-secrets-cloudflare
 
-go 1.27.0
+go 1.27.4
 
 require (
 	github.com/hashicorp/go-hclog v1.6.3

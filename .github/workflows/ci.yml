@@ -2,106 +2,107 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
-  workflow_dispatch:
+    # The acceptance-evidence check reads the pull request body, so it runs in pr-metadata.yml;
+    # a body edit does not re-run this workflow.
+    types: [opened, reopened, synchronize]
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
-    name: Unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - name: Verify formatting
-        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
-      - name: Vet
-        run: go vet ./...
-      - name: Build
-        run: go build ./...
-      - name: Unit tests
-        run: go test ./... -v
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          just-version: '1.59.0'
+      # govulncheck must run inside THIS job's setup-go environment, not
+      # golang/govulncheck-action -- that action always passes go-version:
+      # stable alongside go-version-file, and setup-go ignores go-version-file
+      # whenever go-version is set, so it would scan with the newest Go rather
+      # than the toolchain this module actually pins. Every release ships
+      # whatever stdlib the `go` directive selects, so scanning with a
+      # different toolchain would report a clean bill of health for a binary
+      # that isn't clean.
+      - run: just setup
+      - run: just check
 
-  build:
-    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+  image:
     runs-on: ubuntu-latest
-    needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        goos: [linux, darwin, freebsd, openbsd]
-        goarch: [amd64, arm64]
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - name: Cross-compile
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          just-version: '1.59.0'
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - run: just image
+
+  # The lines a pull request adds carry no identifier, email address, public address or credential
+  # shape. The reusable fails on any event but pull_request, so it runs on pull requests only.
+  # Check run: `privacy-sweep / Privacy sweep`.
+  privacy-sweep:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    uses: rknightion/.github/.github/workflows/privacy-sweep.yml@bb517b707face85c62feee79104c88b64bf2bdc5 # v1.44.0
+
+  # zizmor fails a pull request on any finding (enforce); push runs upload SARIF instead.
+  zizmor:
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    uses: rknightion/.github/.github/workflows/zizmor.yml@bb517b707face85c62feee79104c88b64bf2bdc5 # v1.44.0
+    with:
+      enforce: true
+
+  ci-success:
+    if: always()
+    needs: [test, image, privacy-sweep, zizmor]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check results
         env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: "0"
-        run: go build -o /dev/null ./cmd/vault-cloudflare-secret-engine
-
-  vault:
-    # Runs the compiled plugin inside a real Vault dev server against a fake
-    # Cloudflare API: catalog registration (sha256 + version), version pinning,
-    # leases/revocation, rotation, multiplexing and reload.
-    name: Vault ${{ matrix.vault }}
-    runs-on: ubuntu-latest
-    needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        vault:
-          - "1.21.4" # previous major, last 1.x
-          - "2.0.4"
-          - "2.1.1"
-          - latest # newest GA release, catches upcoming breakage early
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Integration tests
-        run: make test-vault VAULT_VERSION=${{ matrix.vault }}
-
-  acceptance:
-    name: Acceptance tests (live Cloudflare)
-    runs-on: ubuntu-latest
-    needs: test
-    # Live-credential job: the parent Cloudflare token must not be exposed to
-    # unreviewed code, so this only runs for pushes to main (post-review) or an
-    # explicit manual dispatch - never for arbitrary branch pushes or fork PRs.
-    if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch' 
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Acceptance tests
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_TEST_POLICIES: ${{ secrets.CLOUDFLARE_TEST_POLICIES }}
-          # Optional: enables the user-context (token_type=user) case.
-          CLOUDFLARE_USER_API_TOKEN: ${{ secrets.CLOUDFLARE_USER_API_TOKEN }}
-          CLOUDFLARE_USER_TEST_POLICIES: ${{ secrets.CLOUDFLARE_USER_TEST_POLICIES }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "Cloudflare secrets not configured; skipping live acceptance tests."
-            echo "Add CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN repository secrets to enable."
-            exit 0
+          if grep -q '"result": *"failure"\|"result": *"cancelled"' <<< "$NEEDS"; then
+            echo "::error::a required job failed"
+            exit 1
           fi
-          VAULT_ACC=1 go test -run TestAcceptance -v -count=1
+          echo "all jobs passed"
+
+      # A skipped job reports success, so on a pull request the pull request checks must have
+      # actually run and passed.
+      - name: Fail if a pull request check did not run
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        env:
+          PRIVACY_SWEEP: ${{ needs.privacy-sweep.result }}
+          ZIZMOR: ${{ needs.zizmor.result }}
+        run: |
+          if [[ "$PRIVACY_SWEEP" != "success" || "$ZIZMOR" != "success" ]]; then
+            echo "privacy-sweep: ${PRIVACY_SWEEP}, zizmor: ${ZIZMOR}; all must pass on a pull request"
+            exit 1
+          fi
