@@ -125,7 +125,7 @@ func newBackend(m *pluginMetrics) *cloudflareBackend {
 		Clean:        b.clean,
 	}
 	if PluginVersion != "" {
-		b.Backend.RunningVersion = PluginVersion
+		b.RunningVersion = PluginVersion
 	}
 
 	return b

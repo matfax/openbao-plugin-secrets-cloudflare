@@ -35,7 +35,7 @@ func main() {
 	if len(os.Args) == 2 {
 		switch os.Args[1] {
 		case "--version", "-version", "version":
-			fmt.Println(versionString())
+			fmt.Println(versionString()) //nolint:forbidigo // CLI --version output to stdout before plugin.ServeMultiplex.
 			return
 		}
 	}

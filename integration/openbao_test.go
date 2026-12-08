@@ -100,7 +100,7 @@ func envelope(w http.ResponseWriter, status int, result string) {
 	if status >= 400 {
 		ok = "false"
 	}
-	fmt.Fprintf(w, `{"success":%s,"errors":[],"result":%s}`, ok, result)
+	_, _ = fmt.Fprintf(w, `{"success":%s,"errors":[],"result":%s}`, ok, result)
 }
 
 func (f *fakeCloudflare) handle(w http.ResponseWriter, r *http.Request) {
@@ -111,7 +111,7 @@ func (f *fakeCloudflare) handle(w http.ResponseWriter, r *http.Request) {
 	if bearer != f.parentValue {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
-		fmt.Fprint(w, `{"success":false,"errors":[{"code":10000,"message":"invalid token"}]}`)
+		_, _ = fmt.Fprint(w, `{"success":false,"errors":[{"code":10000,"message":"invalid token"}]}`)
 
 		return
 	}
@@ -688,7 +688,7 @@ func TestOpenBao(t *testing.T) {
 		r := client.NewRequest(http.MethodGet, "/v1/sys/internal/specs/openapi")
 		raw, err := client.RawRequestWithContext(ctx, r) //nolint:staticcheck
 		fatalIf(t, err, "openapi")
-		defer raw.Body.Close()
+		defer func() { _ = raw.Body.Close() }()
 
 		var spec struct {
 			Paths map[string]any `json:"paths"`
@@ -751,7 +751,7 @@ func TestOpenBao(t *testing.T) {
 
 		res, err := httpClient.Do(req)
 		fatalIf(t, err, "GET info")
-		defer res.Body.Close()
+		defer func() { _ = res.Body.Close() }()
 
 		if res.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(res.Body)
@@ -783,7 +783,7 @@ func TestOpenBao(t *testing.T) {
 
 		res, err := httpClient.Do(req)
 		fatalIf(t, err, "GET metrics")
-		defer res.Body.Close()
+		defer func() { _ = res.Body.Close() }()
 
 		if res.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(res.Body)

@@ -339,18 +339,18 @@ func (c *cloudflareClient) doOnce(ctx context.Context, method, reqURL string, bo
 		reqBody = bytes.NewReader(bodyBytes)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, reqURL, reqBody)
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, reqBody) //nolint:gosec // G704: base URL is cloudflareAPIBase or operator-controlled CLOUDFLARE_API_BASE_URL (docs/security.md).
 	if err != nil {
 		return attemptResult{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.apiToken)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.httpClient.Do(req) //nolint:gosec // G704: base URL is cloudflareAPIBase or operator-controlled CLOUDFLARE_API_BASE_URL (docs/security.md).
 	if err != nil {
 		return attemptResult{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	retryAfter, retryAfterPresent, retryAfterOK := parseRetryAfter(resp, time.Now())
 	res := attemptResult{

@@ -276,7 +276,7 @@ Cloudflare allows a parent token with `Account API Tokens Write` to mint child t
 This repository uses [`just`](https://github.com/casey/just) as its task runner:
 
 ```sh
-just setup              # install module dependencies, govulncheck, and goimports
+just setup              # install module dependencies, golangci-lint, deadcode, and govulncheck
 just check              # fmt-check, lint (incl. integration & acceptance build tags), verify-no-vault-sdk, audit, race-enabled unit tests
 just image              # cross-compile linux/amd64 binary and build scratch OCI Containerfile
 just test-integration   # run the OpenBao integration suite

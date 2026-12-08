@@ -258,8 +258,9 @@ func resolvePermissionGroups(policies []policy, all []permissionGroup) error {
 	}
 
 	for i := range policies {
-		for j := range policies[i].PermissionGroups {
-			pg := &policies[i].PermissionGroups[j]
+		p := &policies[i]
+		for j := range p.PermissionGroups {
+			pg := &p.PermissionGroups[j]
 			if pg.ID == "" {
 				ids := byName[strings.ToLower(pg.Name)]
 				switch len(ids) {

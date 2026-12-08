@@ -29,7 +29,7 @@ func (r *cloudflareRoleEntry) toResponseData() map[string]interface{} {
 	return map[string]interface{}{
 		"token_type":        r.TokenType,
 		"account_id":        r.AccountID,
-		"policies":          json.RawMessage(r.Policies),
+		"policies":          r.Policies,
 		"request_ip_in":     r.RequestIPIn,
 		"request_ip_not_in": r.RequestIPNotIn,
 		"r2_s3_credentials": r.R2S3Credentials,

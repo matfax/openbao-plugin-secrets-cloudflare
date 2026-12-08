@@ -1,35 +1,47 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# renovate: datasource=github-releases depName=golangci/golangci-lint
+golangci_lint_version := "2.15.0"
+
+# renovate: datasource=go depName=golang.org/x/tools
+x_tools_version := "0.53.0"
+
+tools := justfile_directory() / ".tools"
+export PATH := tools + ":" + env('PATH')
+
 # show the task surface
 default:
     @just --list
 
-# install the Go module dependencies and local task tools idempotently
+# install the Go module dependencies and pinned local task tools into .tools/
 setup:
     go mod download
+    mkdir -p "{{ tools }}"
+    GOBIN="{{ tools }}" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v{{ golangci_lint_version }}
+    GOBIN="{{ tools }}" go install golang.org/x/tools/cmd/deadcode@v{{ x_tools_version }}
     command -v govulncheck >/dev/null || go install golang.org/x/vuln/cmd/govulncheck@latest
-    command -v goimports >/dev/null || go install golang.org/x/tools/cmd/goimports@latest
 
 # format Go source and this justfile in place
 [group('check')]
 fmt:
-    gofmt -l -s -w .
-    goimports -w .
+    golangci-lint fmt
     just --fmt
 
 # verify Go source and this justfile are formatted without mutating files
 [group('check')]
 fmt-check:
-    @test -z "$(gofmt -l -s .)" || { gofmt -l -s .; echo "run: just fmt"; exit 1; }
-    @test -z "$(goimports -l .)" || { goimports -l .; echo "run: just fmt"; exit 1; }
+    golangci-lint fmt --diff
     just --fmt --check
 
 # run static analysis across default, integration and acceptance build tags
 [group('check')]
 [no-exit-message]
 lint:
-    go vet ./...
-    go vet -tags "integration acceptance" ./...
+    golangci-lint config verify
+    golangci-lint run ./...
+    golangci-lint run --build-tags=integration,acceptance ./...
+    @out="$(deadcode -test ./...)"; test -z "$out" || { printf '%s\n' "$out"; exit 1; }
+    @out="$(deadcode -test -tags integration,acceptance ./...)"; test -z "$out" || { printf '%s\n' "$out"; exit 1; }
 
 # verify this fork never re-imports the HashiCorp Vault SDK
 [group('check')]
