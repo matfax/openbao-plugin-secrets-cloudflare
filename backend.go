@@ -51,6 +51,24 @@ type cloudflareBackend struct {
 	// deterministic periodic-tidy and expiry checks.
 	now func() time.Time
 
+	// oauthBaseURL, when non-empty, overrides the root of Cloudflare's OAuth
+	// endpoints. Like apiBaseURL it is not settable through any path: the
+	// compiled plugin honors the CLOUDFLARE_OAUTH_BASE_URL environment
+	// variable, which is operator-controlled.
+	oauthBaseURL string
+	// oauthMu guards the OAuth state below and the read-modify-write of the
+	// stored refresh token. It is separate from lock because a refresh needs
+	// exclusive access while tidy holds lock for reading, and a RWMutex cannot
+	// be upgraded. Lock order is lock, then oauthMu, never the reverse, and no
+	// token-endpoint request is made while lock is held.
+	oauthMu sync.Mutex
+	// oauthAccess is the cached access token (memory only) and
+	// oauthAccessExpiry is when Cloudflare stops accepting it.
+	oauthAccess       string
+	oauthAccessExpiry time.Time
+	// oauthPending is the one authorization started and not yet completed.
+	oauthPending *oauthPendingAuth
+
 	// Tidy pass state (active node only; guarded by tidyMu).
 	tidyMu        sync.Mutex
 	tidyClosed    bool
@@ -73,12 +91,15 @@ func (b *cloudflareBackend) currentTime() time.Time {
 }
 
 // newClient builds a Cloudflare client for a parent token, applying the
-// backend's API base override when set (tests only).
+// backend's API base override when set (tests only). When Cloudflare answers
+// HTTP 401 the client reports it, so a cached OAuth access token that stopped
+// working is dropped and the next operation refreshes.
 func (b *cloudflareBackend) newClient(token string) *cloudflareClient {
 	c := newCloudflareClient(token)
 	if b.apiBaseURL != "" {
 		c.baseURL = b.apiBaseURL
 	}
+	c.onUnauthorized = func() { b.dropOAuthAccessToken(token) }
 	return c
 }
 
@@ -95,6 +116,9 @@ func newBackend(m *pluginMetrics) *cloudflareBackend {
 	if v := os.Getenv("CLOUDFLARE_API_BASE_URL"); v != "" {
 		b.apiBaseURL = v
 	}
+	if v := os.Getenv("CLOUDFLARE_OAUTH_BASE_URL"); v != "" {
+		b.oauthBaseURL = v
+	}
 
 	b.Backend = &framework.Backend{
 		Help:        strings.TrimSpace(backendHelp),
@@ -102,6 +126,7 @@ func newBackend(m *pluginMetrics) *cloudflareBackend {
 		Paths: framework.PathAppend(
 			pathRole(b),
 			pathTidy(b),
+			pathConfigOAuth(b),
 			[]*framework.Path{
 				pathConfig(b),
 				pathConfigRotateRoot(b),
@@ -114,8 +139,8 @@ func newBackend(m *pluginMetrics) *cloudflareBackend {
 			secretToken(b),
 		},
 		PathsSpecial: &logical.Paths{
-			SealWrapStorage: []string{configStoragePath},
-			Unauthenticated: []string{"info", "metrics"},
+			SealWrapStorage: []string{configStoragePath, oauthStoragePrefix},
+			Unauthenticated: []string{"info", "metrics", "config/oauth/callback"},
 		},
 		// Recovers interrupted root rotations (see walRotateRoot / walRollback).
 		WALRollback:       b.walRollback,

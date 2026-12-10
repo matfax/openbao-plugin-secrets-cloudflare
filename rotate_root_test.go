@@ -282,3 +282,35 @@ func TestRotateRootWALRollbackHealthy(t *testing.T) {
 		t.Fatalf("rollback on a healthy state must be silent, got %v", err)
 	}
 }
+
+// TestRotateRootRejectedInOAuthMode verifies the account context cannot be
+// rotated when its credential is an OAuth grant: there is no parent token to
+// roll, and nothing may be sent to Cloudflare.
+func TestRotateRootRejectedInOAuthMode(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"abcdef0123456789abcdef0123456789","status":"active"}}`)
+	}))
+	defer srv.Close()
+
+	oauth := newFakeOAuthServer(t)
+	b, storage, _ := newOAuthTestBackend(t, srv.URL, oauth)
+	authorizeOAuth(t, b, storage)
+
+	resp, err := b.HandleRequest(context.Background(), &logical.Request{
+		Operation: logical.UpdateOperation,
+		Path:      "config/rotate-root",
+		Storage:   storage,
+		Data:      map[string]interface{}{"token_type": tokenTypeAccount},
+	})
+	if err != nil {
+		t.Fatalf("unexpected hard error: %v", err)
+	}
+	if resp == nil || !resp.IsError() || !strings.Contains(resp.Error().Error(), "config/oauth/start") {
+		t.Fatalf("expected an error response naming config/oauth/start, got %v", resp)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("cloudflare API got %d requests, want 0", got)
+	}
+}

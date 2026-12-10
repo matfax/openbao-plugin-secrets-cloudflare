@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
@@ -30,7 +31,9 @@ const (
 
 // cloudflareConfig is the persisted backend configuration. It can hold
 // credentials for the account context, the user context, or both; a role's
-// token_type selects which credential is used.
+// token_type selects which credential is used. The account context takes its
+// credential either from a parent API token or from an OAuth grant (the
+// oauth_* fields), never both.
 type cloudflareConfig struct {
 	AccountID           string        `json:"cloudflare_account_id"`
 	APIToken            string        `json:"cloudflare_api_token"`
@@ -38,6 +41,19 @@ type cloudflareConfig struct {
 	TTL                 time.Duration `json:"ttl"`
 	MaxTTL              time.Duration `json:"max_ttl"`
 	DisablePeriodicTidy bool          `json:"disable_periodic_tidy"`
+
+	// The OAuth fields are omitted when empty, so a config that never used
+	// OAuth mode is stored exactly as before.
+	OAuthClientID     string   `json:"oauth_client_id,omitempty"`
+	OAuthClientSecret string   `json:"oauth_client_secret,omitempty"`
+	OAuthRedirectURI  string   `json:"oauth_redirect_uri,omitempty"`
+	OAuthScopes       []string `json:"oauth_scopes,omitempty"`
+}
+
+// oauthEnabled reports whether the account context takes its credential from
+// an OAuth grant instead of a parent API token.
+func (c *cloudflareConfig) oauthEnabled() bool {
+	return c.OAuthClientID != ""
 }
 
 // parentTokenFor returns the configured parent API token for a token context,
@@ -86,6 +102,35 @@ func pathConfig(b *cloudflareBackend) *framework.Path {
 					Sensitive: true,
 				},
 			},
+			"oauth_client_id": {
+				Type:        framework.TypeString,
+				Description: "Client ID of a Cloudflare OAuth client. Setting it puts the account context in OAuth mode, in place of cloudflare_api_token. Writing it empty turns OAuth mode off and clears the other oauth_* fields.",
+				DisplayAttrs: &framework.DisplayAttributes{
+					Name: "OAuth Client ID",
+				},
+			},
+			"oauth_client_secret": {
+				Type:        framework.TypeString,
+				Description: "Client secret of the Cloudflare OAuth client. Required in OAuth mode.",
+				DisplayAttrs: &framework.DisplayAttributes{
+					Name:      "OAuth Client Secret",
+					Sensitive: true,
+				},
+			},
+			"oauth_redirect_uri": {
+				Type:        framework.TypeString,
+				Description: "Redirect URI registered on the OAuth client: the https URL of this mount's config/oauth/callback path. Required in OAuth mode.",
+				DisplayAttrs: &framework.DisplayAttributes{
+					Name: "OAuth Redirect URI",
+				},
+			},
+			"oauth_scopes": {
+				Type:        framework.TypeCommaStringSlice,
+				Description: "Scopes to request for the grant, comma separated. They bound what minted tokens can do. Required in OAuth mode; offline_access is added automatically.",
+				DisplayAttrs: &framework.DisplayAttributes{
+					Name: "OAuth Scopes",
+				},
+			},
 			"ttl": {
 				Type:        framework.TypeDurationSecond,
 				Description: "Default lease TTL for generated tokens. Defaults to 1h.",
@@ -128,6 +173,15 @@ func (b *cloudflareBackend) pathConfigRead(ctx context.Context, req *logical.Req
 		return nil, nil
 	}
 
+	grant, err := getOAuthGrant(ctx, req.Storage)
+	if err != nil {
+		return nil, err
+	}
+	scopes := config.OAuthScopes
+	if scopes == nil {
+		scopes = []string{}
+	}
+
 	return &logical.Response{
 		Data: map[string]interface{}{
 			"cloudflare_account_id":     config.AccountID,
@@ -136,6 +190,13 @@ func (b *cloudflareBackend) pathConfigRead(ctx context.Context, req *logical.Req
 			"ttl":                       int64(config.TTL.Seconds()),
 			"max_ttl":                   int64(config.MaxTTL.Seconds()),
 			"disable_periodic_tidy":     config.DisablePeriodicTidy,
+			"oauth_client_id":           config.OAuthClientID,
+			"oauth_client_secret":       maskToken(config.OAuthClientSecret),
+			"oauth_redirect_uri":        config.OAuthRedirectURI,
+			"oauth_scopes":              scopes,
+			// True when a refresh token is stored, which is when the account
+			// context can mint in OAuth mode.
+			"oauth_authorized": grant != nil,
 		},
 	}, nil
 }
@@ -156,6 +217,10 @@ func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Re
 		}
 		config = &cloudflareConfig{}
 	}
+	// A grant belongs to the client and the scopes it was approved for.
+	hadOAuth := config.oauthEnabled()
+	oldClientID := config.OAuthClientID
+	oldScopes := slices.Clone(config.OAuthScopes)
 
 	if v, ok := d.GetOk("cloudflare_account_id"); ok {
 		config.AccountID = v.(string)
@@ -165,6 +230,24 @@ func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Re
 	}
 	if v, ok := d.GetOk("cloudflare_user_api_token"); ok {
 		config.UserAPIToken = v.(string)
+	}
+	if v, ok := d.GetOk("oauth_client_id"); ok {
+		config.OAuthClientID = v.(string)
+	}
+	// oauthDetailWritten records that this request set one of the fields that
+	// only mean something together with oauth_client_id.
+	oauthDetailWritten := false
+	if v, ok := d.GetOk("oauth_client_secret"); ok {
+		config.OAuthClientSecret = v.(string)
+		oauthDetailWritten = oauthDetailWritten || config.OAuthClientSecret != ""
+	}
+	if v, ok := d.GetOk("oauth_redirect_uri"); ok {
+		config.OAuthRedirectURI = v.(string)
+		oauthDetailWritten = oauthDetailWritten || config.OAuthRedirectURI != ""
+	}
+	if v, ok := d.GetOk("oauth_scopes"); ok {
+		config.OAuthScopes = v.([]string)
+		oauthDetailWritten = oauthDetailWritten || len(config.OAuthScopes) > 0
 	}
 
 	if v, ok := d.GetOk("ttl"); ok {
@@ -184,9 +267,35 @@ func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Re
 		return logical.ErrorResponse("ttl cannot exceed max_ttl"), nil
 	}
 
-	// The account context needs both the account ID and its token.
-	if (config.AccountID == "") != (config.APIToken == "") {
-		return logical.ErrorResponse("account credentials require both cloudflare_account_id and cloudflare_api_token"), nil
+	// The account context needs the account ID and exactly one credential: a
+	// parent API token, or the OAuth client an OAuth grant is obtained with.
+	if config.oauthEnabled() {
+		if config.APIToken != "" {
+			return logical.ErrorResponse("set either cloudflare_api_token or the oauth_* fields for the account context, not both"), nil
+		}
+		if config.AccountID == "" {
+			return logical.ErrorResponse("oauth mode requires cloudflare_account_id"), nil
+		}
+		if config.OAuthClientSecret == "" {
+			return logical.ErrorResponse("oauth mode requires oauth_client_secret"), nil
+		}
+		if err := validateOAuthRedirectURI(config.OAuthRedirectURI); err != nil {
+			return logical.ErrorResponse(err.Error()), nil
+		}
+		if err := validateOAuthScopes(config.OAuthScopes); err != nil {
+			return logical.ErrorResponse(err.Error()), nil
+		}
+	} else {
+		// oauth_client_id is the mode switch: without it the other OAuth
+		// fields mean nothing. Setting one is a mistake worth reporting;
+		// values left over from OAuth mode being turned off are not kept.
+		if oauthDetailWritten {
+			return logical.ErrorResponse("oauth_client_secret, oauth_redirect_uri and oauth_scopes require oauth_client_id"), nil
+		}
+		config.OAuthClientSecret, config.OAuthRedirectURI, config.OAuthScopes = "", "", nil
+		if (config.AccountID == "") != (config.APIToken == "") {
+			return logical.ErrorResponse("account credentials require both cloudflare_account_id and cloudflare_api_token"), nil
+		}
 	}
 	if config.AccountID != "" {
 		if err := validateAccountID(config.AccountID); err != nil {
@@ -194,10 +303,19 @@ func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Re
 		}
 	}
 	// At least one usable context (account and/or user) must be configured.
-	hasAccount := config.AccountID != "" && config.APIToken != ""
+	hasAccount := config.AccountID != "" && (config.APIToken != "" || config.oauthEnabled())
 	hasUser := config.UserAPIToken != ""
 	if !hasAccount && !hasUser {
 		return logical.ErrorResponse("configure account credentials (cloudflare_account_id + cloudflare_api_token) and/or a user credential (cloudflare_user_api_token)"), nil
+	}
+
+	// Remove the grant before the new settings are stored: if this write then
+	// fails, the context needs a new consent, but a grant is never left paired
+	// with a client or with scopes it was not approved for.
+	if hadOAuth && (!config.oauthEnabled() || config.OAuthClientID != oldClientID || !slices.Equal(config.OAuthScopes, oldScopes)) {
+		if err := b.clearOAuthGrant(ctx, req.Storage); err != nil {
+			return nil, err
+		}
 	}
 
 	entry, err := logical.StorageEntryJSON(configStoragePath, config)
@@ -215,6 +333,11 @@ func (b *cloudflareBackend) pathConfigDelete(ctx context.Context, req *logical.R
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
+	// The grant is removed here but not revoked at Cloudflare: that is done in
+	// the Cloudflare dashboard.
+	if err := b.clearOAuthGrant(ctx, req.Storage); err != nil {
+		return nil, err
+	}
 	return nil, req.Storage.Delete(ctx, configStoragePath)
 }
 
@@ -335,6 +458,10 @@ func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logic
 	}
 	if config == nil {
 		return nil, errBackendNotConfigured
+	}
+
+	if tokenType == tokenTypeAccount && config.oauthEnabled() {
+		return logical.ErrorResponse("rotate-root is not supported with an oauth grant; write to config/oauth/start to replace the grant"), nil
 	}
 
 	token, err := config.parentTokenFor(tokenType)

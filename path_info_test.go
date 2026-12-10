@@ -79,7 +79,7 @@ func TestPathsSpecialUnauthenticated(t *testing.T) {
 	if special == nil {
 		t.Fatal("SpecialPaths() returned nil")
 	}
-	want := []string{"info", "metrics"}
+	want := []string{"info", "metrics", "config/oauth/callback"}
 	if !slices.Equal(special.Unauthenticated, want) {
 		t.Fatalf("SpecialPaths().Unauthenticated = %v, want %v", special.Unauthenticated, want)
 	}
