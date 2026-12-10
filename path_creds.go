@@ -127,8 +127,11 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 
 	// Select the parent credential for this role's token context; fail clearly
 	// if that context is not configured.
-	parentToken, err := config.parentTokenFor(scope.Type)
+	parentToken, err := b.parentCredential(ctx, req.Storage, config, scope.Type)
 	if err != nil {
+		if errors.Is(err, errOAuthUnavailable) {
+			return nil, err
+		}
 		return logical.ErrorResponse(err.Error()), nil
 	}
 	client := b.newClient(parentToken)
