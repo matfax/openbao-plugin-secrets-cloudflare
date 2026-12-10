@@ -15,6 +15,7 @@ Key capabilities:
 - Optional S3-compatible Cloudflare R2 credentials derived from the minted token
 - Periodic and manual token tidying (`tidy`, `tidy/status`) to reclaim expired `obao-` tokens against Cloudflare's 500-token account quota
 - Standby forwarding (`ForwardPerformanceStandby`), WAL-backed parent token rotation (`config/rotate-root`), and unauthenticated `info` / Prometheus `metrics` endpoints
+- Optional OAuth credential mode for the `account` context, where an OAuth grant replaces the parent API token
 
 ## Install
 
@@ -88,7 +89,7 @@ bao write cloudflare/config \
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `cloudflare_account_id` | string | `""` | 32-character lowercase hex Cloudflare account ID. Required together with `cloudflare_api_token`. |
+| `cloudflare_account_id` | string | `""` | 32-character lowercase hex Cloudflare account ID. Required together with `cloudflare_api_token`, or with the `oauth_*` fields in [OAuth mode](#oauth-credential-mode-account-context). |
 | `cloudflare_api_token` | string | `""` | Parent API token for `token_type=account` roles (needs `Account · API Tokens · Edit`). |
 | `cloudflare_user_api_token` | string | `""` | Parent API token for `token_type=user` roles (needs `User · API Tokens · Edit`). |
 | `ttl` | duration | `1h` | Default lease TTL for minted tokens. Must not exceed `max_ttl`. |
@@ -99,6 +100,46 @@ At least one context (`cloudflare_account_id` + `cloudflare_api_token`, and/or `
 
 - **Seal wrapping and redaction**: `config` is stored in seal-wrapped storage (`SealWrapStorage`), and reading `cloudflare/config` returns `***redacted***` for configured parent tokens (or `""` if unset) without disclosing token length or bytes.
 - **Strict field validation (breaking change from upstream)**: All write and update endpoints reject unknown request parameters with **HTTP 400** (`unknown field: ...`) rather than silently ignoring them with a warning.
+
+### OAuth Credential Mode (Account Context)
+
+A parent API token that can create tokens can create them with permissions it does not hold itself (see [Security Summary](#security-summary)). OAuth mode replaces that parent token for the `account` context with an OAuth grant: the plugin creates tokens with a short-lived access token, and Cloudflare [documents](https://developers.cloudflare.com/changelog/post/2026-10-01-account-api-token-provisioning/) that tokens created this way are limited to the scopes approved at consent. The `user` context is unchanged and can be configured next to it.
+
+1. Create an OAuth client in the Cloudflare dashboard (**Manage Account** > **OAuth clients**) with response type `code`, the grant types authorization code and refresh token, the token endpoint authentication method `client_secret_post`, and the redirect URI of this mount's callback, for example `https://openbao.example.com/v1/cloudflare/config/oauth/callback`. Give it the scope that allows creating account API tokens plus one scope for each permission the mount may hand out.
+2. Write the client to the config, in place of `cloudflare_api_token`:
+
+   ```sh
+   bao write cloudflare/config \
+       cloudflare_account_id="<32-hex-account-id>" \
+       oauth_client_id="<client-id>" \
+       oauth_client_secret="<client-secret>" \
+       oauth_redirect_uri="https://openbao.example.com/v1/cloudflare/config/oauth/callback" \
+       oauth_scopes="account-api-tokens.write,workers-r2-bucket-item.write"
+   ```
+
+3. Start the authorization and approve it in a browser:
+
+   ```sh
+   bao write -f cloudflare/config/oauth/start
+   ```
+
+   Open the returned `auth_url` (valid for `expires_in` seconds, for one use). After the consent page Cloudflare redirects the browser to `config/oauth/callback`, which answers `Authorization complete.` in plain text. `bao read cloudflare/config` then reports `oauth_authorized` as `true`.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `oauth_client_id` | string | `""` | Client ID of the OAuth client. Setting it selects OAuth mode; it cannot be combined with `cloudflare_api_token`. Writing it empty turns OAuth mode off and clears the other `oauth_*` fields. |
+| `oauth_client_secret` | string | `""` | Client secret. Returned as `***redacted***` on read. |
+| `oauth_redirect_uri` | string | `""` | The `https` URL of this mount's `config/oauth/callback`, exactly as registered on the OAuth client. |
+| `oauth_scopes` | comma list | `[]` | Scopes to request. `offline_access` is added automatically so that a refresh token is issued. |
+| `oauth_authorized` | bool (read only) | `false` | Whether a grant is stored, which is when `token_type=account` roles can mint. |
+
+What an operator needs to know that the fields do not say:
+
+- **Only the operator's browser calls the callback.** Cloudflare redirects the browser; its servers never connect to OpenBao. The redirect URI therefore has to be reachable from where the consent is approved, not from the internet. The callback is the one unauthenticated path that changes state, and it does so only for the `state` value that `config/oauth/start` handed to an authenticated caller.
+- **The grant is the credential.** The refresh token is kept in seal-wrapped storage under `oauth/`; the access token is held in memory and refreshed when it nears expiry. Neither is returned by any path.
+- **A grant belongs to its client and scopes.** Changing `oauth_client_id` or `oauth_scopes`, turning OAuth mode off, or deleting the config discards the stored grant, and the mount needs a new consent. The plugin does not revoke the grant at Cloudflare: do that in the dashboard.
+- **A lost grant stops minting until a person consents again.** If Cloudflare no longer accepts the grant, `creds` fails with an error that names `config/oauth/start`, and `oauth_authorized` turns `false`. Leases that end in the meantime are cleared without deleting their tokens, which then end at their `expires_on` backstop; a later tidy pass removes them.
+- **The hourly tidy pass also keeps the grant in use.** With `disable_periodic_tidy=true` an idle mount does not touch the grant between mints.
 
 ## Roles (`role/<name>`)
 
@@ -207,6 +248,8 @@ bao write -f cloudflare/config/rotate-root token_type=account
 
 Use `token_type=user` to rotate `cloudflare_user_api_token`. The endpoint returns `rotated`, `token_id`, and `token_type` without exposing the new secret. Only a top-level parent token holding `API Tokens · Write` can roll its own value (Cloudflare forbids API-minted sub-tokens from holding token-management permissions).
 
+In [OAuth mode](#oauth-credential-mode-account-context) the `account` context has no parent token to roll, so `token_type=account` is rejected. Replace the grant with `config/oauth/start` instead.
+
 **WAL-backed recovery**: Before calling Cloudflare, the plugin writes a `rotate-root` write-ahead log (WAL) entry (`WALRollbackMinAge = 5m`), aborting before any mutation if storage is not writable. If OpenBao crashes after Cloudflare rolls the value and before storage persists it, `walRollback` checks whether the stored credential still authenticates; on HTTP 401 it retains the WAL entry and logs a `CRITICAL` error with recovery steps (mint a fresh top-level parent token in the Cloudflare dashboard and write it to `cloudflare/config`) on every rollback pass until resolved.
 
 ## Tidy (`tidy`, `tidy/status`, Periodic Tidy)
@@ -267,9 +310,11 @@ Both `info` and `metrics` are registered in `PathsSpecial.Unauthenticated` so he
 
 Because the plugin serves multiplexed (`plugin.ServeMultiplex`), metrics are held in a single process-wide Prometheus registry per plugin OS process across all mounts and namespaces on a node. In HA deployments, scrape **every OpenBao node** rather than only scraping through a load balancer.
 
+The only other unauthenticated path is `config/oauth/callback`, the browser redirect target of [OAuth mode](#oauth-credential-mode-account-context). It is not an observability endpoint and returns no data.
+
 ## Security Summary
 
-Cloudflare allows a parent token with `Account API Tokens Write` to mint child tokens with permissions the parent itself does not hold, and expired tokens continue counting toward the 500-token account quota until deleted. Consequently, `role/*` writers hold near-account-root authority and should be isolated with OpenBao ACLs and rate-limit quotas. See [docs/security.md](docs/security.md) for the full threat model, live Cloudflare API probe results, example ACL policies, and quota configuration.
+Cloudflare allows a parent token with `Account API Tokens Write` to mint child tokens with permissions the parent itself does not hold, and expired tokens continue counting toward the 500-token account quota until deleted. Consequently, `role/*` writers hold near-account-root authority and should be isolated with OpenBao ACLs and rate-limit quotas. [OAuth mode](#oauth-credential-mode-account-context) narrows that authority to the scopes of an OAuth grant, at the cost of a third unauthenticated path (`config/oauth/callback`) and a credential that only a person can restore. See [docs/security.md](docs/security.md) for the full threat model, live Cloudflare API probe results, example ACL policies, and quota configuration.
 
 ## Development
 

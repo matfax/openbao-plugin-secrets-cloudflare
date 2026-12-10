@@ -2,6 +2,7 @@ package cloudflaresecrets
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -80,10 +81,14 @@ func (b *cloudflareBackend) secretTokenRevoke(ctx context.Context, req *logical.
 		b.Logger().Warn("cloudflare backend not configured at revoke; relying on token expiry backstop", "token_id", tokenID)
 		return nil, nil
 	}
-	token, err := config.parentTokenFor(scope.Type)
+	token, err := b.parentCredential(ctx, req.Storage, config, scope.Type)
 	if err != nil {
+		if errors.Is(err, errOAuthUnavailable) {
+			// Worth retrying: OpenBao keeps the lease and calls revoke again.
+			return nil, fmt.Errorf("error revoking cloudflare token %s: %w", tokenID, err)
+		}
 		outcome = metricOutcomeSkippedNoConfig
-		b.Logger().Warn("parent credential no longer configured; cannot revoke, relying on token expiry backstop", "token_id", tokenID, "token_type", scope.Type)
+		b.Logger().Warn("parent credential no longer configured or authorized; cannot revoke, relying on token expiry backstop", "token_id", tokenID, "token_type", scope.Type)
 		return nil, nil
 	}
 

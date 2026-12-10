@@ -1223,3 +1223,145 @@ func TestTidyClosedPreventsNewPass(t *testing.T) {
 		t.Fatal("periodic tick after Cleanup started a tidy pass")
 	}
 }
+
+// TestTidyOAuthMode verifies a tidy pass in OAuth mode authenticates with the
+// grant's access token, keeps that token out of tidy/status, and has no
+// account target when there is no grant.
+func TestTidyOAuthMode(t *testing.T) {
+	ctx := context.Background()
+	runTidy := func(t *testing.T, b *cloudflareBackend, storage logical.Storage) map[string]any {
+		t.Helper()
+		resp, err := b.HandleRequest(ctx, &logical.Request{Operation: logical.UpdateOperation, Path: "tidy", Storage: storage})
+		if err != nil {
+			t.Fatalf("tidy: %v", err)
+		}
+		assertTidyAcceptedResponse(t, resp)
+		waitForTidyDone(t, b)
+		return readTidyStatus(t, b, storage)
+	}
+	targetTypes := func(t *testing.T, status map[string]any) []string {
+		t.Helper()
+		lastPass, _ := status["last_pass"].(map[string]any)
+		targets, _ := lastPass["targets"].([]map[string]any)
+		var types []string
+		for _, target := range targets {
+			types = append(types, target["token_type"].(string))
+		}
+		return types
+	}
+
+	t.Run("pass_uses_the_access_token_and_never_reports_it", func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			bearers []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			mu.Lock()
+			bearers = append(bearers, bearer)
+			mu.Unlock()
+			// An error that echoes the credential, as a proxy might.
+			writeEnvelope(w, http.StatusForbidden, fmt.Sprintf(`{"success":false,"errors":[{"code":9109,"message":"denied for %s"}]}`, bearer))
+		}))
+		defer srv.Close()
+
+		oauth := newFakeOAuthServer(t)
+		b, storage, _ := newOAuthTestBackend(t, srv.URL, oauth)
+		authorizeOAuth(t, b, storage)
+
+		status := runTidy(t, b, storage)
+		mu.Lock()
+		got := slices.Clone(bearers)
+		mu.Unlock()
+		if len(got) != 1 || got[0] != "access-token-1" {
+			t.Fatalf("bearer tokens sent to cloudflare = %v, want [access-token-1]", got)
+		}
+		if types := targetTypes(t, status); !slices.Equal(types, []string{tokenTypeAccount}) {
+			t.Fatalf("tidy targets = %v, want [account]", types)
+		}
+		rawJSON, err := json.Marshal(status)
+		if err != nil {
+			t.Fatalf("marshal status: %v", err)
+		}
+		if strings.Contains(string(rawJSON), "access-token-1") {
+			t.Fatalf("tidy/status leaked the access token: %s", rawJSON)
+		}
+		if !strings.Contains(string(rawJSON), "[redacted]") {
+			t.Fatalf("expected the echoed access token to be redacted, got: %s", rawJSON)
+		}
+	})
+
+	t.Run("scheduled_pass_refreshes_unless_periodic_tidy_is_disabled", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeEnvelope(w, http.StatusOK, `{"success":true,"result":[]}`)
+		}))
+		defer srv.Close()
+
+		oauth := newFakeOAuthServer(t)
+		b, storage, clk := newOAuthTestBackend(t, srv.URL, oauth)
+		authorizeOAuth(t, b, storage)
+		b.tidyMu.Lock()
+		b.tidyLastStart = clk.Now()
+		b.tidyMu.Unlock()
+		tick := func() {
+			t.Helper()
+			if err := b.periodicFunc(ctx, &logical.Request{Storage: storage}); err != nil {
+				t.Fatalf("periodicFunc: %v", err)
+			}
+			waitForTidyDone(t, b)
+		}
+
+		// Disabled: the scheduler still ticks, and must leave the grant alone
+		// even though the access token has expired.
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{"disable_periodic_tidy": true})
+		clk.Advance(2 * time.Hour)
+		tick()
+		tick()
+		if n := len(oauth.requests("refresh_token")); n != 0 {
+			t.Fatalf("refreshes with periodic tidy disabled = %d, want 0", n)
+		}
+
+		// Enabled: the due pass refreshes once, which keeps the grant in use.
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation, Path: "config", Storage: storage,
+			Data: map[string]interface{}{"disable_periodic_tidy": false},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("config update: err=%v resp=%v", err, resp)
+		}
+		tick()
+		tick()
+		if n := len(oauth.requests("refresh_token")); n != 1 {
+			t.Fatalf("refreshes for one due scheduled pass = %d, want 1", n)
+		}
+		if types := targetTypes(t, readTidyStatus(t, b, storage)); !slices.Equal(types, []string{tokenTypeAccount}) {
+			t.Fatalf("tidy targets = %v, want [account]", types)
+		}
+	})
+
+	t.Run("no_grant_means_no_account_target", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.URL.Path != "/user/tokens" {
+				t.Errorf("unexpected tidy request %s %s", r.Method, r.URL.Path)
+			}
+			writeEnvelope(w, http.StatusOK, `{"success":true,"result":[]}`)
+		}))
+		defer srv.Close()
+
+		oauth := newFakeOAuthServer(t)
+		b, storage, _ := newOAuthTestBackend(t, srv.URL, oauth)
+		data := oauthConfigData()
+		data["cloudflare_user_api_token"] = "user-parent"
+		mustWrite(t, ctx, b, storage, "config", data)
+
+		status := runTidy(t, b, storage)
+		if types := targetTypes(t, status); !slices.Equal(types, []string{tokenTypeUser}) {
+			t.Fatalf("tidy targets = %v, want [user]", types)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("cloudflare API got %d requests, want 1 (the user target)", got)
+		}
+	})
+}

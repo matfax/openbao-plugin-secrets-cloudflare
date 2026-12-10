@@ -2,6 +2,7 @@ package cloudflaresecrets
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -205,6 +206,167 @@ func TestConfigDisablePeriodicTidy(t *testing.T) {
 		v, ok := resp.Data["disable_periodic_tidy"].(bool)
 		if !ok || v {
 			t.Fatalf("legacy config disable_periodic_tidy = %#v (ok=%v), want false", resp.Data["disable_periodic_tidy"], ok)
+		}
+	})
+}
+
+// TestConfigWriteValidationOAuth covers the account context's second
+// credential form: the OAuth client fields, which exclude a parent API token.
+func TestConfigWriteValidationOAuth(t *testing.T) {
+	with := func(overrides map[string]interface{}) map[string]interface{} {
+		data := oauthConfigData()
+		for k, v := range overrides {
+			if v == nil {
+				delete(data, k)
+			} else {
+				data[k] = v
+			}
+		}
+		return data
+	}
+	cases := []struct {
+		name    string
+		data    map[string]interface{}
+		wantErr bool
+	}{
+		{"oauth only", with(nil), false},
+		{"oauth with user token", with(map[string]interface{}{"cloudflare_user_api_token": "u"}), false},
+		{"oauth and api token", with(map[string]interface{}{"cloudflare_api_token": "t"}), true},
+		{"without account_id", with(map[string]interface{}{"cloudflare_account_id": nil}), true},
+		{"without client secret", with(map[string]interface{}{"oauth_client_secret": nil}), true},
+		{"without redirect uri", with(map[string]interface{}{"oauth_redirect_uri": nil}), true},
+		{"http redirect uri", with(map[string]interface{}{"oauth_redirect_uri": "http://openbao.example.com/v1/cloudflare/config/oauth/callback"}), true},
+		{"redirect uri without host", with(map[string]interface{}{"oauth_redirect_uri": "https:///callback"}), true},
+		{"redirect uri with fragment", with(map[string]interface{}{"oauth_redirect_uri": testOAuthRedirectURI + "#x"}), true},
+		{"without scopes", with(map[string]interface{}{"oauth_scopes": nil}), true},
+		{"scope with a space", with(map[string]interface{}{"oauth_scopes": []string{"two words"}}), true},
+		{"oauth fields without client id", with(map[string]interface{}{"oauth_client_id": nil}), true},
+		{"static token with a stray oauth field", map[string]interface{}{"cloudflare_account_id": testAccountID, "cloudflare_api_token": "t", "oauth_scopes": "account-api-tokens.write"}, true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			b, storage := newTestBackend(t)
+			resp, err := b.HandleRequest(ctx, &logical.Request{
+				Operation: logical.CreateOperation,
+				Path:      "config",
+				Storage:   storage,
+				Data:      c.data,
+			})
+			if err != nil {
+				t.Fatalf("unexpected hard error: %v", err)
+			}
+			gotErr := resp != nil && resp.IsError()
+			if gotErr != c.wantErr {
+				t.Fatalf("wantErr=%v gotErr=%v (resp=%v)", c.wantErr, gotErr, resp)
+			}
+		})
+	}
+}
+
+// TestConfigReadOAuthFields verifies a read returns the OAuth settings with
+// the client secret masked, and reports no grant before any consent.
+func TestConfigReadOAuthFields(t *testing.T) {
+	ctx := context.Background()
+	b, storage := newTestBackend(t)
+	mustWrite(t, ctx, b, storage, "config", oauthConfigData())
+
+	resp, err := b.HandleRequest(ctx, &logical.Request{Operation: logical.ReadOperation, Path: "config", Storage: storage})
+	if err != nil || resp == nil {
+		t.Fatalf("read: err=%v resp=%v", err, resp)
+	}
+	if resp.Data["oauth_client_secret"] != redactedToken {
+		t.Fatalf("oauth_client_secret = %q, want the fixed mask", resp.Data["oauth_client_secret"])
+	}
+	if resp.Data["oauth_client_id"] != testOAuthClientID || resp.Data["oauth_redirect_uri"] != testOAuthRedirectURI {
+		t.Fatalf("oauth client fields not returned: %#v", resp.Data)
+	}
+	scopes, _ := resp.Data["oauth_scopes"].([]string)
+	if strings.Join(scopes, ",") != "account-api-tokens.write,workers-r2-bucket-item.write" {
+		t.Fatalf("oauth_scopes = %#v", resp.Data["oauth_scopes"])
+	}
+	if authorized, ok := resp.Data["oauth_authorized"].(bool); !ok || authorized {
+		t.Fatalf("oauth_authorized = %#v, want false", resp.Data["oauth_authorized"])
+	}
+	if resp.Data["cloudflare_api_token"] != "" {
+		t.Fatalf("cloudflare_api_token = %q, want empty in oauth mode", resp.Data["cloudflare_api_token"])
+	}
+}
+
+// TestConfigChangeClearsOAuthGrant verifies a grant is dropped exactly when it
+// no longer matches the configuration it was approved for: a different client,
+// different scopes, OAuth mode turned off, or the config deleted.
+func TestConfigChangeClearsOAuthGrant(t *testing.T) {
+	cases := []struct {
+		name      string
+		op        logical.Operation
+		data      map[string]interface{}
+		wantGrant bool
+	}{
+		{"unrelated field keeps the grant", logical.UpdateOperation, map[string]interface{}{"ttl": 120}, true},
+		{"new client secret keeps the grant", logical.UpdateOperation, map[string]interface{}{"oauth_client_secret": "another-secret"}, true},
+		{"same scopes rewritten keep the grant", logical.UpdateOperation, map[string]interface{}{"oauth_scopes": "account-api-tokens.write,workers-r2-bucket-item.write"}, true},
+		{"different client id", logical.UpdateOperation, map[string]interface{}{"oauth_client_id": "another-client"}, false},
+		{"different scopes", logical.UpdateOperation, map[string]interface{}{"oauth_scopes": "account-api-tokens.write"}, false},
+		{"oauth mode turned off", logical.UpdateOperation, map[string]interface{}{"oauth_client_id": "", "cloudflare_api_token": "parent"}, false},
+		{"config deleted", logical.DeleteOperation, nil, false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			oauth := newFakeOAuthServer(t)
+			b, storage, _ := newOAuthTestBackend(t, "http://127.0.0.1:0", oauth)
+			authorizeOAuth(t, b, storage)
+
+			resp, err := b.HandleRequest(ctx, &logical.Request{Operation: c.op, Path: "config", Storage: storage, Data: c.data})
+			if err != nil || (resp != nil && resp.IsError()) {
+				t.Fatalf("config %s: err=%v resp=%v", c.op, err, resp)
+			}
+			if got := storedRefreshToken(t, storage) != ""; got != c.wantGrant {
+				t.Fatalf("grant stored = %v, want %v", got, c.wantGrant)
+			}
+		})
+	}
+
+	t.Run("turning oauth mode off drops the client secret", func(t *testing.T) {
+		ctx := context.Background()
+		b, storage := newTestBackend(t)
+		mustWrite(t, ctx, b, storage, "config", oauthConfigData())
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation, Path: "config", Storage: storage,
+			Data: map[string]interface{}{"oauth_client_id": "", "cloudflare_api_token": "parent"},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("config update: err=%v resp=%v", err, resp)
+		}
+		entry, err := storage.Get(ctx, "config")
+		if err != nil || entry == nil {
+			t.Fatalf("get config: err=%v entry=%v", err, entry)
+		}
+		if strings.Contains(string(entry.Value), testOAuthClientSecret) || strings.Contains(string(entry.Value), "oauth_") {
+			t.Fatalf("stored config still holds oauth settings: %s", entry.Value)
+		}
+	})
+
+	t.Run("a config change cancels a pending authorization", func(t *testing.T) {
+		ctx := context.Background()
+		oauth := newFakeOAuthServer(t)
+		b, storage, _ := newOAuthTestBackend(t, "http://127.0.0.1:0", oauth)
+		authorizeOAuth(t, b, storage)
+		u, _ := oauthStart(t, b, storage)
+
+		resp, err := b.HandleRequest(ctx, &logical.Request{
+			Operation: logical.UpdateOperation, Path: "config", Storage: storage,
+			Data: map[string]interface{}{"oauth_scopes": "account-api-tokens.write"},
+		})
+		if err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("config update: err=%v resp=%v", err, resp)
+		}
+		// The consent URL handed out before the change asked for the old scopes.
+		if status, _ := oauthCallback(t, b, storage, map[string]interface{}{"state": u.Query().Get("state"), "code": testOAuthCode}); status != http.StatusBadRequest {
+			t.Fatalf("callback for a cancelled authorization: status = %d, want 400", status)
 		}
 	})
 }

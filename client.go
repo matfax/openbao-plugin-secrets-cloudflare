@@ -86,6 +86,9 @@ type cloudflareClient struct {
 	// no429Retry disables retrying HTTP 429 responses when true (used by tidy
 	// passes so rate limits end the target's work immediately).
 	no429Retry bool
+	// onUnauthorized, when set, is called each time Cloudflare answers HTTP
+	// 401, which means it no longer accepts apiToken.
+	onUnauthorized func()
 }
 
 func newCloudflareClient(apiToken string) *cloudflareClient {
@@ -292,6 +295,9 @@ func (c *cloudflareClient) doWithResultInfo(ctx context.Context, method, path st
 			return res.resultInfo, nil
 		}
 		lastErr = err
+		if res.status == http.StatusUnauthorized && c.onUnauthorized != nil {
+			c.onUnauthorized()
+		}
 
 		// status == 0 indicates a transport error (no HTTP response).
 		transient := res.status == 0 || res.status == http.StatusTooManyRequests || res.status >= 500

@@ -14,6 +14,11 @@ Read this before deploying `openbao-plugin-secrets-cloudflare` against a product
 2. **Minted Cloudflare API tokens and derived R2 S3 keypairs**:
    - `token`, `token_id`, and (when opted in) `r2_access_key_id` / `r2_secret_access_key` are returned once on `creds/<role>`.
    - Bound to an OpenBao lease and carrying a Cloudflare-side `expires_on` backstop (`max_ttl + 5m`).
+3. **OAuth client secret and grant (OAuth mode, `oauth_client_secret` and the refresh token)**:
+   - The client secret is stored with `config` and masked as `***redacted***` on read.
+   - The refresh token is stored under `oauth/`, which is listed in `SealWrapStorage` as a prefix. It is never held in memory beyond the request that uses it.
+   - The access token exists in memory only. As the parent credential of a tidy target it is scrubbed from `tidy/status` and tidy logs like a parent token.
+   - No path returns the refresh token, the access token, the authorization code or the PKCE verifier. Logs carry the event and an error class, never these values or a token endpoint response body.
 
 ### Actors
 
@@ -21,9 +26,9 @@ Read this before deploying `openbao-plugin-secrets-cloudflare` against a product
 | --- | --- | --- |
 | (a) Credential consumers | `creds/<role>` (read / update) | Mint leased tokens from pre-defined roles |
 | (b) Role authors | `role/*` (create / update / read / list / delete) | Define `policies`, `account_id`, `request_ip_*`, `r2_s3_credentials`, TTLs |
-| (c) Mount administrators | `config`, `config/rotate-root`, `tidy`, `tidy/status` | Manage parent credentials, rotate root token, trigger/inspect tidy |
-| (d) Unauthenticated listener reachers | `info`, `metrics` | Read build metadata and Prometheus counters without an OpenBao token |
-| (e) Catalog administrators | `sys/plugins/catalog` / server environment | Control the plugin binary and `CLOUDFLARE_API_BASE_URL` |
+| (c) Mount administrators | `config`, `config/rotate-root`, `config/oauth/start`, `tidy`, `tidy/status` | Manage parent credentials, rotate root token, start an OAuth authorization, trigger/inspect tidy |
+| (d) Unauthenticated listener reachers | `info`, `metrics`, `config/oauth/callback` | Read build metadata and Prometheus counters without an OpenBao token; reach the OAuth callback, which acts only on the `state` of an authorization a mount administrator started |
+| (e) Catalog administrators | `sys/plugins/catalog` / server environment | Control the plugin binary, `CLOUDFLARE_API_BASE_URL` and `CLOUDFLARE_OAUTH_BASE_URL` |
 
 ## Verified Cloudflare Behaviour (Live Probes, 2026-12-06)
 
@@ -51,6 +56,7 @@ Cloudflare does **not** cap a child token's permissions to the permissions held 
 
 - **Restrict the parent token's scope at creation time**: create the parent token in the Cloudflare dashboard (or via global API key, per Probe 2) scoped strictly to the target account(s) and holding only `Account API Tokens Write` (or `User API Tokens Write`). Do not share a single parent token across unrelated security boundaries; use separate OpenBao mounts per tenant or account.
 - **Separate OpenBao ACL policies** for mount administrators, role authors, and credential consumers. Grant `role/*` write access only to identities trusted with near-account-root authority.
+- **Use OAuth mode for the account context** (`oauth_*` fields on `config`, then `config/oauth/start`). There is then no parent token: tokens are created with the access token of an OAuth grant, and Cloudflare [documents](https://developers.cloudflare.com/changelog/post/2026-10-01-account-api-token-provisioning/) that their permissions are limited to the scopes granted at consent. A role author's reach becomes those scopes instead of everything Probes 4 and 5 allow. This limit is Cloudflare's documented behaviour; the probes above were made with a parent API token and do not cover it. Scopes name permissions, not resources, so a role can still target any resource of the account that a granted scope applies to.
 
 Example OpenBao ACL policy for **mount administrators**:
 
@@ -60,6 +66,11 @@ path "cloudflare/config" {
 }
 
 path "cloudflare/config/rotate-root" {
+  capabilities = ["update"]
+}
+
+# OAuth mode only. config/oauth/callback is unauthenticated: no policy applies to it.
+path "cloudflare/config/oauth/start" {
   capabilities = ["update"]
 }
 
@@ -139,11 +150,15 @@ When a role sets `r2_s3_credentials=true`, `r2_access_key_id` equals `token_id` 
 ### 6. `config/rotate-root` WAL Recovery and `config` Deletion
 
 - **WAL-backed root rotation**: `config/rotate-root` requires a top-level parent token (Probes 1, 2, 8: sub-tokens cannot hold `API Tokens Write`, while top-level parent tokens can roll their own value). Before calling Cloudflare, the plugin writes a `rotate-root` WAL entry (`WALRollbackMinAge = 5m`) so a non-writable storage backend aborts cleanly before invalidating the old secret. If OpenBao crashes after Cloudflare rolls the value and before storage persists it, `walRollback` verifies the stored token against Cloudflare and logs a `CRITICAL` error on every rollback pass until an administrator creates a fresh top-level parent token in the Cloudflare dashboard and writes it to `cloudflare/config`.
+- **OAuth mode has no `rotate-root` and no WAL**: with an OAuth grant there is no parent token to roll, so `config/rotate-root` rejects `token_type=account`. The grant is replaced by a new consent through `config/oauth/start`. A refresh may rotate the refresh token; the plugin persists the new one before it uses the access token and fails the operation if it cannot. A write-ahead log would not help here: a rotated refresh token that was never received cannot be recovered by any later step, and the recovery is the same either way.
+- **Losing the OAuth grant**: the grant ends when it is revoked at Cloudflare, when the OAuth client is removed, or when a refresh succeeded at Cloudflare and its response was lost. The plugin then removes the stored refresh token (`oauth_authorized` reads `false`), `creds` fails with an error that names `config/oauth/start`, and tidy passes have no account targets. Only a person can restore it, by consenting again. Lease revocation in that state behaves as it does without a parent credential (next point): the lease is cleared and the token ends at `expires_on`. A token endpoint that is unreachable or answers with a server error is different: operations fail and are retried, and the stored grant is kept.
 - **Deleting `config` before disabling the mount**: if `config` is deleted (or a token context's parent credential is removed) while leases remain active, subsequent lease revocation (`secretTokenRevoke`) logs a warning, skips the Cloudflare API delete call (recording `skipped_no_config` on `openbao_cloudflare_revoke_total`), and clears the OpenBao lease instead of wedging mount disable. The Cloudflare token still expires at `expires_on` and is deleted if tidy runs later on a reconfigured mount.
 
 ### 7. `CLOUDFLARE_API_BASE_URL` Trust Boundary
 
 `newBackend` reads `CLOUDFLARE_API_BASE_URL` from the plugin process environment to allow integration tests to point the compiled binary at a local mock server. No API path on the engine can read or set this URL. Only `sys/plugins/catalog` administrators (who already control the plugin binary and `env` configuration) or the OpenBao host operator can set it, giving it the same trust level as the plugin binary itself.
+
+`CLOUDFLARE_OAUTH_BASE_URL` is read the same way and sits behind the same boundary. It replaces the root of Cloudflare's authorization and token endpoints, to which the plugin sends the OAuth client secret, authorization codes and refresh tokens.
 
 ### 8. Unauthenticated `info` and `metrics` Privacy Guarantees
 
@@ -152,3 +167,14 @@ When a role sets `r2_s3_credentials=true`, `r2_access_key_id` equals `token_id` 
 - `info` returns only static project metadata (`project_name`, `project_docs`) and build metadata (`build_version`, `build_revision`).
 - `metrics` emits Prometheus text format with only fixed, low-cardinality labels (`token_type`, `outcome`, `version`, `revision`, `goversion`) plus Go runtime and process collectors. It never emits account IDs, role names, token IDs, or error text.
 - Because the plugin uses `plugin.ServeMultiplex` with a process-wide Prometheus registry (`sharedMetricsOnce`), metrics are **aggregated per plugin OS process across all mounts and namespaces on a node**. In multi-tenant deployments where cross-mount aggregate counts should not be exposed unauthenticated, restrict access to `info` and `metrics` at the reverse proxy or listener firewall.
+
+`config/oauth/callback` is the third unauthenticated path and the only one that can change state. It exists because the browser that Cloudflare redirects after the consent page carries no OpenBao token. What it guarantees:
+
+- **Nothing happens without the right `state`.** `config/oauth/start` hands a random `state` to its authenticated caller and keeps only its SHA-256 in memory. The callback compares in constant time. On a missing, expired or wrong `state` it changes nothing and sends nothing, so an anonymous caller can neither cancel a pending authorization nor make the plugin issue a request.
+- **One authorization, one use, ten minutes.** Only the latest `start` is pending. A matching callback spends it before anything else, whatever the outcome.
+- **The code is bound to the plugin.** The authorization request uses PKCE (`S256`); the verifier never leaves the plugin process. A code that leaks from a browser history, an ingress access log or the audit log (where it is HMAC'd) cannot be redeemed by anyone else and is single use at Cloudflare.
+- **A foreign grant gains nothing.** A grant approved for another Cloudflare account cannot act on the configured `cloudflare_account_id`.
+- **Fixed plain-text replies.** The response is one of two constant strings as `text/plain`. Request parameters (including `error_description`) and token endpoint responses are never reflected.
+- **No cross-site trigger.** `config/oauth/start` needs an OpenBao token, which a browser sends as a header and never on its own, so another site cannot start an authorization.
+
+The callback only needs to be reachable from the browser that approves the consent. Where it is exposed more widely, it can be restricted at the reverse proxy like `info` and `metrics`.

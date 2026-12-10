@@ -15,3 +15,4 @@ Modifications:
 - Added obao- token naming, HTTP 429 Retry-After wait cap, and periodic/manual token tidying (tidy, tidy/status).
 - Added unauthenticated info and Prometheus metrics endpoints.
 - Ported integration tests to OpenBao (bao) and added OpenBao documentation and security model.
+- Added an OAuth credential mode for the account context (config/oauth/start, config/oauth/callback).

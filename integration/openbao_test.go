@@ -7,7 +7,8 @@
 // plugin in the catalog (sha256 + semver version, as an operator would), mount
 // it and drive every endpoint against a fake Cloudflare API, which the plugin
 // reaches through the CLOUDFLARE_API_BASE_URL environment variable injected at
-// catalog registration.
+// catalog registration. The same fake serves the OAuth token endpoint, reached
+// through CLOUDFLARE_OAUTH_BASE_URL.
 //
 //	BAO_BIN=$(which bao) go test -tags integration ./integration -v
 package integration
@@ -22,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,6 +49,13 @@ const (
 
 	pgDNSReadID  = "11111111111111111111111111111111"
 	pgZoneReadID = "22222222222222222222222222222222"
+
+	oauthClientID     = "integration-client"
+	oauthClientSecret = "integration-client-secret"
+	oauthCode         = "integration-authorization-code"
+	// oauthAccessLifetime is how long the fake honours an access token. It is
+	// short so the suite can outlive one and see the plugin refresh.
+	oauthAccessLifetime = 2 * time.Second
 )
 
 var (
@@ -77,6 +86,17 @@ type fakeCloudflare struct {
 	tokens      map[string]*fakeToken // token id -> state
 	nextID      int
 	lastCreate  map[string]any // body of the last create call
+
+	// OAuth token endpoint state. Access tokens are accepted as a parent
+	// credential until they expire; every grant request rotates the refresh
+	// token, and oauthDead makes the endpoint refuse the grant.
+	oauthSeq          int
+	oauthRefresh      string
+	oauthAccess       string
+	oauthAccessExpiry time.Time
+	oauthRefreshes    int
+	oauthDead         bool
+	oauthLastExchange url.Values
 }
 
 func newFakeCloudflare(t *testing.T) *fakeCloudflare {
@@ -107,8 +127,15 @@ func (f *fakeCloudflare) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if r.Method == http.MethodPost && r.URL.Path == "/oauth2/token" {
+		f.handleOAuthToken(w, r)
+
+		return
+	}
+
 	bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if bearer != f.parentValue {
+	oauthBearer := f.oauthAccess != "" && bearer == f.oauthAccess && time.Now().Before(f.oauthAccessExpiry)
+	if bearer != f.parentValue && !oauthBearer {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = fmt.Fprint(w, `{"success":false,"errors":[{"code":10000,"message":"invalid token"}]}`)
@@ -163,6 +190,84 @@ func (f *fakeCloudflare) handle(w http.ResponseWriter, r *http.Request) {
 		envelope(w, http.StatusOK, "null")
 	default:
 		envelope(w, http.StatusNotFound, "null")
+	}
+}
+
+// handleOAuthToken implements the authorization code and refresh token grants
+// with client_secret_post authentication. The caller holds f.mu.
+func (f *fakeCloudflare) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	refuse := func(status int, code string) {
+		w.WriteHeader(status)
+		_, _ = fmt.Fprintf(w, `{"error":%q,"error_description":"fake token endpoint refused the request"}`, code)
+	}
+	if err := r.ParseForm(); err != nil {
+		refuse(http.StatusBadRequest, "invalid_request")
+
+		return
+	}
+	form := r.PostForm
+	if form.Get("client_id") != oauthClientID || form.Get("client_secret") != oauthClientSecret {
+		refuse(http.StatusUnauthorized, "invalid_client")
+
+		return
+	}
+
+	switch form.Get("grant_type") {
+	case "authorization_code":
+		if form.Get("code") != oauthCode || form.Get("code_verifier") == "" {
+			refuse(http.StatusBadRequest, "invalid_grant")
+
+			return
+		}
+		f.oauthLastExchange = form
+	case "refresh_token":
+		if f.oauthDead || f.oauthRefresh == "" || form.Get("refresh_token") != f.oauthRefresh {
+			refuse(http.StatusBadRequest, "invalid_grant")
+
+			return
+		}
+		f.oauthRefreshes++
+	default:
+		refuse(http.StatusBadRequest, "unsupported_grant_type")
+
+		return
+	}
+
+	f.oauthSeq++
+	f.oauthRefresh = fmt.Sprintf("oauth-refresh-%d", f.oauthSeq)
+	f.oauthAccess = fmt.Sprintf("oauth-access-%d", f.oauthSeq)
+	f.oauthAccessExpiry = time.Now().Add(oauthAccessLifetime)
+	_, _ = fmt.Fprintf(w, `{"access_token":%q,"refresh_token":%q,"token_type":"bearer","expires_in":%d}`,
+		f.oauthAccess, f.oauthRefresh, int(oauthAccessLifetime.Seconds()))
+}
+
+// oauthState returns the refresh token the fake currently accepts, how many
+// refresh grants it has served and the form of the last code exchange.
+func (f *fakeCloudflare) oauthState() (string, int, url.Values) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.oauthRefresh, f.oauthRefreshes, f.oauthLastExchange
+}
+
+// killOAuthGrant makes the fake behave as if the grant was revoked: refreshes
+// are refused and the current access token stops working.
+func (f *fakeCloudflare) killOAuthGrant() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.oauthDead = true
+	f.oauthAccess = ""
+}
+
+// expire marks a token as gone, as Cloudflare does at its expires_on.
+func (f *fakeCloudflare) expire(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if tok := f.tokens[id]; tok != nil {
+		tok.Active = false
 	}
 }
 
@@ -441,7 +546,10 @@ func TestOpenBao(t *testing.T) {
 			"version": version,
 			// Point the plugin at the fake API; operator-controlled, injected
 			// into the plugin process by the server.
-			"env": []string{"CLOUDFLARE_API_BASE_URL=" + fake.URL},
+			"env": []string{
+				"CLOUDFLARE_API_BASE_URL=" + fake.URL,
+				"CLOUDFLARE_OAUTH_BASE_URL=" + fake.URL,
+			},
 		})
 		return err
 	}
@@ -825,6 +933,176 @@ func TestOpenBao(t *testing.T) {
 			if strings.Contains(body, forbidden) {
 				t.Fatalf("metrics response contains forbidden identifier %q", forbidden)
 			}
+		}
+	})
+
+	// The OAuth subtests run on their own mount, so the account context of the
+	// mounts above keeps its static parent token.
+	const oauthMount = "cloudflare-oauth"
+	// Tokens minted on the OAuth mount that are still leased when its grant dies.
+	var oauthOutstanding []string
+	oauthCallbackURL := baoAddr + "/v1/" + oauthMount + "/config/oauth/callback"
+	getCallback := func(t *testing.T, query url.Values) (int, string, string) {
+		t.Helper()
+		// A plain client: the callback must work without an OpenBao token.
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, oauthCallbackURL+"?"+query.Encode(), nil)
+		fatalIf(t, err, "build callback request")
+		res, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		fatalIf(t, err, "GET callback")
+		defer func() { _ = res.Body.Close() }()
+		body, err := io.ReadAll(res.Body)
+		fatalIf(t, err, "read callback body")
+
+		return res.StatusCode, res.Header.Get("Content-Type"), string(body)
+	}
+
+	t.Run("oauth: consent through start and the unauthenticated callback", func(t *testing.T) {
+		fatalIf(t, sys.MountWithContext(ctx, oauthMount, &api.MountInput{
+			Type:   pluginName,
+			Config: api.MountConfigInput{PluginVersion: pluginVersion},
+		}), "oauth mount")
+
+		redirectURI := "https://openbao.example.com/v1/" + oauthMount + "/config/oauth/callback"
+		_, err := logical.Write(oauthMount+"/config", map[string]any{
+			"cloudflare_account_id": accountID,
+			"oauth_client_id":       oauthClientID,
+			"oauth_client_secret":   oauthClientSecret,
+			"oauth_redirect_uri":    redirectURI,
+			"oauth_scopes":          "account-api-tokens.write,workers-r2-bucket-item.write",
+			"ttl":                   "10m",
+			"max_ttl":               "2h",
+		})
+		fatalIf(t, err, "oauth config write")
+
+		resp, err := logical.Read(oauthMount + "/config")
+		fatalIf(t, err, "oauth config read")
+		if resp.Data["oauth_client_secret"] != "***redacted***" || resp.Data["oauth_authorized"] != false {
+			t.Fatalf("unexpected oauth config before consent: %v", resp.Data)
+		}
+
+		resp, err = logical.Write(oauthMount+"/config/oauth/start", nil)
+		fatalIf(t, err, "oauth start")
+		rawURL, _ := resp.Data["auth_url"].(string)
+		authURL, err := url.Parse(rawURL)
+		fatalIf(t, err, "parse auth_url")
+		if !strings.HasPrefix(rawURL, fake.URL+"/oauth2/auth?") {
+			t.Fatalf("auth_url %q does not point at the authorization endpoint", rawURL)
+		}
+		state := authURL.Query().Get("state")
+		if state == "" || authURL.Query().Get("code_challenge") == "" {
+			t.Fatalf("auth_url %q lacks state or code_challenge", rawURL)
+		}
+
+		status, _, _ := getCallback(t, url.Values{"state": {"not-the-state"}, "code": {oauthCode}})
+		if status != http.StatusBadRequest {
+			t.Fatalf("callback with a wrong state: status = %d, want 400", status)
+		}
+
+		// Cloudflare adds parameters of its own to the redirect; they must not
+		// make the callback fail.
+		status, contentType, body := getCallback(t, url.Values{"state": {state}, "code": {oauthCode}, "scope": {"offline_access"}, "iss": {fake.URL}})
+		if status != http.StatusOK {
+			t.Fatalf("callback status = %d, want 200: %s", status, body)
+		}
+		if !strings.HasPrefix(contentType, "text/plain") || !strings.Contains(body, "Authorization complete") {
+			t.Fatalf("callback answered %q %q, want the plain-text confirmation", contentType, body)
+		}
+
+		_, _, exchange := fake.oauthState()
+		if exchange.Get("redirect_uri") != redirectURI {
+			t.Fatalf("code exchange redirect_uri = %q, want %q", exchange.Get("redirect_uri"), redirectURI)
+		}
+
+		resp, err = logical.Read(oauthMount + "/config")
+		fatalIf(t, err, "oauth config read after consent")
+		if resp.Data["oauth_authorized"] != true {
+			t.Fatalf("oauth_authorized = %v after consent, want true", resp.Data["oauth_authorized"])
+		}
+
+		// The state is single use.
+		if status, _, _ := getCallback(t, url.Values{"state": {state}, "code": {oauthCode}}); status != http.StatusBadRequest {
+			t.Fatalf("replayed callback: status = %d, want 400", status)
+		}
+	})
+
+	t.Run("oauth: mint, lease revoke and tidy use the grant", func(t *testing.T) {
+		_, err := logical.Write(oauthMount+"/role/r2", map[string]any{
+			"policies": fmt.Sprintf(`[{"permission_groups":[{"id":%q}],"resources":{"a":"*"}}]`, pgDNSReadID),
+			"ttl":      "5m",
+		})
+		fatalIf(t, err, "oauth role write")
+
+		resp, err := logical.Read(oauthMount + "/creds/r2")
+		fatalIf(t, err, "oauth creds read")
+		id, _ := resp.Data["token_id"].(string)
+		if resp.LeaseID == "" || !fake.isActive(id) {
+			t.Fatalf("expected a leased, active token, got %+v", resp)
+		}
+		fatalIf(t, sys.RevokeWithContext(ctx, resp.LeaseID), "oauth lease revoke")
+		if fake.isActive(id) {
+			t.Fatalf("token %s still active in cloudflare after lease revoke", id)
+		}
+
+		past := time.Now().UTC().Add(-time.Hour)
+		expired := fake.seedToken("obao-oauth-expired-1", &past)
+		_, err = logical.WriteWithContext(ctx, oauthMount+"/tidy", nil)
+		fatalIf(t, err, "oauth tidy start")
+		deadline := time.Now().Add(15 * time.Second)
+		for fake.isActive(expired) {
+			if time.Now().After(deadline) {
+				status, _ := logical.ReadWithContext(ctx, oauthMount+"/tidy/status")
+				t.Fatalf("tidy did not delete the expired token in oauth mode: %+v", status)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+
+	t.Run("oauth: an expired access token is refreshed and the rotated refresh token kept", func(t *testing.T) {
+		refreshBefore, countBefore, _ := fake.oauthState()
+		time.Sleep(oauthAccessLifetime + 500*time.Millisecond)
+
+		for i := range 2 {
+			resp, err := logical.Read(oauthMount + "/creds/r2")
+			if err != nil {
+				t.Fatalf("mint %d after the access token expired: %v", i+1, err)
+			}
+			id, _ := resp.Data["token_id"].(string)
+			oauthOutstanding = append(oauthOutstanding, id)
+		}
+		refreshAfter, countAfter, _ := fake.oauthState()
+		// The fake accepts only the refresh token it issued last, so two
+		// successful refreshes prove each rotated token was stored and used.
+		if countAfter < countBefore+2 || refreshAfter == refreshBefore {
+			t.Fatalf("refreshes went from %d to %d and the refresh token from %q to %q; want two more rotations",
+				countBefore, countAfter, refreshBefore, refreshAfter)
+		}
+	})
+
+	t.Run("oauth: a dead grant does not block disabling the mount", func(t *testing.T) {
+		resp, err := logical.Read(oauthMount + "/creds/r2")
+		fatalIf(t, err, "oauth creds read")
+		id, _ := resp.Data["token_id"].(string)
+		oauthOutstanding = append(oauthOutstanding, id)
+
+		fake.killOAuthGrant()
+		_, err = logical.Read(oauthMount + "/creds/r2")
+		if err == nil || !strings.Contains(err.Error(), "config/oauth/start") {
+			t.Fatalf("expected a mint error naming config/oauth/start, got %v", err)
+		}
+		cfg, err := logical.Read(oauthMount + "/config")
+		fatalIf(t, err, "oauth config read")
+		if cfg.Data["oauth_authorized"] != false {
+			t.Fatalf("oauth_authorized = %v after the grant died, want false", cfg.Data["oauth_authorized"])
+		}
+
+		fatalIf(t, sys.UnmountWithContext(ctx, oauthMount), "unmount with a dead grant")
+
+		// The plugin could not delete these; Cloudflare removes them at expires_on.
+		for _, tok := range oauthOutstanding {
+			if !fake.isActive(tok) {
+				t.Fatalf("token %s was deleted although the grant was dead", tok)
+			}
+			fake.expire(tok)
 		}
 	})
 

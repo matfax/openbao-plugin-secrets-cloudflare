@@ -216,3 +216,48 @@ func TestCredsTokenNameFormatAndTruncation(t *testing.T) {
 		}
 	})
 }
+
+// TestCredsOAuthMode verifies that in OAuth mode a mint authenticates to
+// Cloudflare with the grant's access token, and that without a grant the
+// caller is told which path authorizes the mount.
+func TestCredsOAuthMode(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("mint_sends_the_access_token", func(t *testing.T) {
+		oauth := newFakeOAuthServer(t)
+		api := newOAuthMintAPI(t)
+		b, storage, _ := newOAuthTestBackend(t, api.srv.URL, oauth)
+		authorizeOAuth(t, b, storage)
+		writeOAuthTestRole(t, b, storage)
+
+		resp := mustCreds(t, ctx, b, storage, "r")
+		if resp.Data["token"] != "val-1" || resp.Secret == nil {
+			t.Fatalf("unexpected mint response: %#v", resp.Data)
+		}
+		if got := api.seenBearers(); len(got) != 1 || got[0] != "access-token-1" {
+			t.Fatalf("bearer tokens sent to cloudflare = %v, want [access-token-1]", got)
+		}
+	})
+
+	t.Run("no_grant_names_the_start_path", func(t *testing.T) {
+		oauth := newFakeOAuthServer(t)
+		api := newOAuthMintAPI(t)
+		b, storage, _ := newOAuthTestBackend(t, api.srv.URL, oauth)
+		mustWrite(t, ctx, b, storage, "config", oauthConfigData())
+		writeOAuthTestRole(t, b, storage)
+
+		resp, err := b.HandleRequest(ctx, &logical.Request{Operation: logical.ReadOperation, Path: "creds/r", Storage: storage})
+		if err != nil {
+			t.Fatalf("unexpected hard error: %v", err)
+		}
+		if resp == nil || !resp.IsError() || !strings.Contains(resp.Error().Error(), "config/oauth/start") {
+			t.Fatalf("expected an error response naming config/oauth/start, got %v", resp)
+		}
+		if n := len(api.seenBearers()); n != 0 {
+			t.Fatalf("cloudflare API got %d requests without a grant, want 0", n)
+		}
+		if n := len(oauth.requests("")); n != 0 {
+			t.Fatalf("token endpoint got %d requests without a grant, want 0", n)
+		}
+	})
+}
