@@ -123,7 +123,7 @@ A parent API token that can create tokens can create them with permissions it do
    bao write -f cloudflare/config/oauth/start
    ```
 
-   Open the returned `auth_url` (valid for `expires_in` seconds, for one use). After the consent page Cloudflare redirects the browser to `config/oauth/callback`, which answers `Authorization complete.` in plain text. `bao read cloudflare/config` then reports `oauth_authorized` as `true`.
+   Open the returned `auth_url` (valid for `expires_in` seconds, for one use). Treat it as a secret until it is used: whoever opens it first can complete or spoil the authorization. After the consent page Cloudflare redirects the browser to `config/oauth/callback`, which answers `Authorization complete.` in plain text. `bao read cloudflare/config` then reports `oauth_authorized` as `true`.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -137,7 +137,7 @@ What an operator needs to know that the fields do not say:
 
 - **Only the operator's browser calls the callback.** Cloudflare redirects the browser; its servers never connect to OpenBao. The redirect URI therefore has to be reachable from where the consent is approved, not from the internet. The callback is the one unauthenticated path that changes state, and it does so only for the `state` value that `config/oauth/start` handed to an authenticated caller.
 - **The grant is the credential.** The refresh token is kept in seal-wrapped storage under `oauth/`; the access token is held in memory and refreshed when it nears expiry. Neither is returned by any path.
-- **A grant belongs to its client and scopes.** Changing `oauth_client_id` or `oauth_scopes`, turning OAuth mode off, or deleting the config discards the stored grant, and the mount needs a new consent. The plugin does not revoke the grant at Cloudflare: do that in the dashboard.
+- **A grant belongs to its account, client and scopes.** Changing `cloudflare_account_id`, `oauth_client_id` or `oauth_scopes`, turning OAuth mode off, or deleting the config discards the stored grant, and the mount needs a new consent. The plugin does not revoke the grant at Cloudflare: do that in the dashboard.
 - **A lost grant stops minting until a person consents again.** If Cloudflare no longer accepts the grant, `creds` fails with an error that names `config/oauth/start`, and `oauth_authorized` turns `false`. Leases that end in the meantime are cleared without deleting their tokens, which then end at their `expires_on` backstop; a later tidy pass removes them.
 - **The hourly tidy pass also keeps the grant in use.** With `disable_periodic_tidy=true` an idle mount does not touch the grant between mints.
 
