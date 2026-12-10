@@ -217,8 +217,10 @@ func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Re
 		}
 		config = &cloudflareConfig{}
 	}
-	// A grant belongs to the client and the scopes it was approved for.
+	// A grant belongs to the account, the client and the scopes it was
+	// approved for.
 	hadOAuth := config.oauthEnabled()
+	oldAccountID := config.AccountID
 	oldClientID := config.OAuthClientID
 	oldScopes := slices.Clone(config.OAuthScopes)
 
@@ -311,8 +313,8 @@ func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Re
 
 	// Remove the grant before the new settings are stored: if this write then
 	// fails, the context needs a new consent, but a grant is never left paired
-	// with a client or with scopes it was not approved for.
-	if hadOAuth && (!config.oauthEnabled() || config.OAuthClientID != oldClientID || !slices.Equal(config.OAuthScopes, oldScopes)) {
+	// with an account, a client or scopes it was not approved for.
+	if hadOAuth && (!config.oauthEnabled() || config.AccountID != oldAccountID || config.OAuthClientID != oldClientID || !slices.Equal(config.OAuthScopes, oldScopes)) {
 		if err := b.clearOAuthGrant(ctx, req.Storage); err != nil {
 			return nil, err
 		}
