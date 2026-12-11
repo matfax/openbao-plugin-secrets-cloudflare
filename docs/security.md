@@ -45,6 +45,10 @@ The following behaviour was verified directly against the live Cloudflare v4 API
 | 7 | Parent lists account tokens | Sees every token in the account, not only its own |
 | 8 | Parent rolls its own value | Succeeded |
 | 9 | Token with `expires_on` = now + 2 min, checked 2 min after expiry | `status` still `active`; still counted in `total_count` with and without `include_expired`; deleted cleanly |
+| 10 | OAuth grant with the scopes `account-api-tokens.write` and `workers-r2-bucket-item.write` mints child with `Workers R2 Storage Bucket Item Write` | Succeeded; value prefix `cfat_` |
+| 11 | The same grant mints child with `DNS Write` (no granted scope covers it) | Refused: HTTP 400, code 1001, `The OAuth session does not include the scopes required for the requested permission groups: "DNS Write"` |
+
+Probes 10 and 11 were made on 2026-12-11 in OAuth mode, through a role of this plugin in a running OpenBao, not with a direct API call.
 
 ## Consequences and Mitigations
 
@@ -56,7 +60,7 @@ Cloudflare does **not** cap a child token's permissions to the permissions held 
 
 - **Restrict the parent token's scope at creation time**: create the parent token in the Cloudflare dashboard (or via global API key, per Probe 2) scoped strictly to the target account(s) and holding only `Account API Tokens Write` (or `User API Tokens Write`). Do not share a single parent token across unrelated security boundaries; use separate OpenBao mounts per tenant or account.
 - **Separate OpenBao ACL policies** for mount administrators, role authors, and credential consumers. Grant `role/*` write access only to identities trusted with near-account-root authority.
-- **Use OAuth mode for the account context** (`oauth_*` fields on `config`, then `config/oauth/start`). There is then no parent token: tokens are created with the access token of an OAuth grant, and Cloudflare [documents](https://developers.cloudflare.com/changelog/post/2026-10-01-account-api-token-provisioning/) that their permissions are limited to the scopes granted at consent. A role author's reach becomes those scopes instead of everything Probes 4 and 5 allow. This limit is Cloudflare's documented behaviour; the probes above were made with a parent API token and do not cover it. Scopes name permissions, not resources, so a role can still target any resource of the account that a granted scope applies to.
+- **Use OAuth mode for the account context** (`oauth_*` fields on `config`, then `config/oauth/start`). There is then no parent token: tokens are created with the access token of an OAuth grant, and Cloudflare [documents](https://developers.cloudflare.com/changelog/post/2026-10-01-account-api-token-provisioning/) that their permissions are limited to the scopes granted at consent. A role author's reach becomes those scopes instead of everything Probes 4 and 5 allow. Probes 10 and 11 observed this limit for one permission group inside the granted scopes and one outside them; beyond that it rests on Cloudflare's documentation. Scopes name permissions, not resources, so a role can still target any resource of the account that a granted scope applies to.
 
 Example OpenBao ACL policy for **mount administrators**:
 
