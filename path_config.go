@@ -217,8 +217,10 @@ func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Re
 		}
 		config = &cloudflareConfig{}
 	}
-	// A grant belongs to the client and the scopes it was approved for.
+	// A grant belongs to the account, the client and the scopes it was
+	// approved for.
 	hadOAuth := config.oauthEnabled()
+	oldAccountID := config.AccountID
 	oldClientID := config.OAuthClientID
 	oldScopes := slices.Clone(config.OAuthScopes)
 
@@ -311,8 +313,8 @@ func (b *cloudflareBackend) pathConfigWrite(ctx context.Context, req *logical.Re
 
 	// Remove the grant before the new settings are stored: if this write then
 	// fails, the context needs a new consent, but a grant is never left paired
-	// with a client or with scopes it was not approved for.
-	if hadOAuth && (!config.oauthEnabled() || config.OAuthClientID != oldClientID || !slices.Equal(config.OAuthScopes, oldScopes)) {
+	// with an account, a client or scopes it was not approved for.
+	if hadOAuth && (!config.oauthEnabled() || config.AccountID != oldAccountID || config.OAuthClientID != oldClientID || !slices.Equal(config.OAuthScopes, oldScopes)) {
 		if err := b.clearOAuthGrant(ctx, req.Storage); err != nil {
 			return nil, err
 		}
@@ -497,10 +499,10 @@ func (b *cloudflareBackend) pathConfigRotateRoot(ctx context.Context, req *logic
 		if isRateLimitedError(err) {
 			outcome = metricOutcomeRateLimited
 		}
-		// Nothing rolled; the WAL is stale. Best-effort cleanup (walRollback
-		// verifies and reaps it anyway if this delete fails).
-		_ = framework.DeleteWAL(ctx, req.Storage, walID)
-		return nil, fmt.Errorf("rolling parent token: %w", err)
+		// The non-idempotent PUT may have committed before the response failed.
+		// Keep the WAL so walRollback can verify whether the stored credential
+		// still authenticates and reap or preserve the entry accordingly.
+		return nil, fmt.Errorf("rolling parent token: outcome is unknown; recovery WAL retained for verification: %w", err)
 	}
 	if newValue == "" {
 		return nil, fmt.Errorf("cloudflare returned an empty value when rolling the parent token")

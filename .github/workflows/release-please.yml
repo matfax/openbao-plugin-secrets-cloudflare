@@ -32,7 +32,7 @@ jobs:
       # failure here is infrastructure, not the commit.
       - name: Mint a scoped release token
         id: tok
-        uses: rknightion/.github/.github/actions/broker-token@2598123943ffb06a4cc8943d7d1cb1a9fa2bec0a # v1.48.1
+        uses: rknightion/.github/.github/actions/broker-token@6df4ef367477cfa9b13a1a181c76237a71ec0c42 # v1.50.0
         with:
           permission-set: release-please-openbao-plugin-secrets-cloudflare
           tailscale-client-id: ${{ secrets.TS_WIF_CLIENT_ID }}

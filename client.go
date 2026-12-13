@@ -100,20 +100,52 @@ func newCloudflareClient(apiToken string) *cloudflareClient {
 	}
 }
 
-// cfError is a Cloudflare API error carrying the HTTP status and the first
-// Cloudflare error code/message, so callers can react to specific conditions
-// (for example, treating a 404 on delete as already-gone).
+// cfError is the safe error representation returned by the Cloudflare client.
+// It retains only the operation, HTTP status, and Cloudflare error code so
+// callers can classify failures without exposing request URLs or upstream
+// messages. cause is restricted to context cancellation sentinels so
+// errors.Is continues to work without retaining a destination-bearing error.
 type cfError struct {
+	Operation  string
 	StatusCode int
 	Code       int
-	Message    string
+	cause      error
 }
 
 func (e *cfError) Error() string {
-	if e.Code != 0 || e.Message != "" {
-		return fmt.Sprintf("cloudflare API error (status %d): code %d: %s", e.StatusCode, e.Code, e.Message)
+	operation := e.Operation
+	if operation == "" {
+		operation = "request"
 	}
-	return fmt.Sprintf("cloudflare API request failed with status %d", e.StatusCode)
+	switch {
+	case e.StatusCode != 0 && e.Code != 0:
+		return fmt.Sprintf("cloudflare API %s failed (status %d, code %d)", operation, e.StatusCode, e.Code)
+	case e.StatusCode != 0:
+		return fmt.Sprintf("cloudflare API %s failed (status %d)", operation, e.StatusCode)
+	case e.Code != 0:
+		return fmt.Sprintf("cloudflare API %s failed (code %d)", operation, e.Code)
+	default:
+		return fmt.Sprintf("cloudflare API %s failed", operation)
+	}
+}
+
+func (e *cfError) Unwrap() error {
+	return e.cause
+}
+
+func newCFError(operation string, statusCode, code int, err error) *cfError {
+	apiErr := &cfError{
+		Operation:  operation,
+		StatusCode: statusCode,
+		Code:       code,
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		apiErr.cause = context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		apiErr.cause = context.DeadlineExceeded
+	}
+	return apiErr
 }
 
 // isNotFound reports whether the error signals that the target resource no
@@ -182,10 +214,9 @@ type resultInfo struct {
 	TotalPages int `json:"total_pages"`
 }
 
-// cfAPIError mirrors a single entry of the Cloudflare "errors" array.
+// cfAPIError captures only the safe numeric code from a Cloudflare error.
 type cfAPIError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code int `json:"code"`
 }
 
 // cfResponse is the standard Cloudflare API envelope.
@@ -272,7 +303,7 @@ func (c *cloudflareClient) doWithResultInfo(ctx context.Context, method, path st
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return nil, err
+			return nil, newCFError(method, 0, 0, err)
 		}
 		bodyBytes = b
 	}
@@ -326,11 +357,11 @@ func (c *cloudflareClient) doWithResultInfo(ctx context.Context, method, path st
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, ctx.Err()
+				return nil, newCFError(method, 0, 0, ctx.Err())
 			case <-timer.C:
 			}
 		} else if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, newCFError(method, 0, 0, err)
 		}
 		backoff *= 2
 	}
@@ -347,14 +378,14 @@ func (c *cloudflareClient) doOnce(ctx context.Context, method, reqURL string, bo
 
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, reqBody) //nolint:gosec // G704: base URL is cloudflareAPIBase or operator-controlled CLOUDFLARE_API_BASE_URL (docs/security.md).
 	if err != nil {
-		return attemptResult{}, err
+		return attemptResult{}, newCFError(method, 0, 0, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.apiToken)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req) //nolint:gosec // G704: base URL is cloudflareAPIBase or operator-controlled CLOUDFLARE_API_BASE_URL (docs/security.md).
 	if err != nil {
-		return attemptResult{}, err
+		return attemptResult{}, newCFError(method, 0, 0, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -370,34 +401,33 @@ func (c *cloudflareClient) doOnce(ctx context.Context, method, reqURL string, bo
 	// misbehaving endpoint must not exhaust Vault's memory.
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return res, err
+		return res, newCFError(method, resp.StatusCode, 0, err)
 	}
 
 	var cfResp cfResponse
 	if err := json.Unmarshal(data, &cfResp); err != nil {
 		// The body is not the expected envelope. Do NOT echo it: token-endpoint
 		// responses can contain a freshly minted secret token value.
-		return res, fmt.Errorf("cloudflare: failed to parse response (status %d)", resp.StatusCode)
+		return res, newCFError(method, resp.StatusCode, 0, err)
 	}
 
 	if !cfResp.Success {
-		apiErr := &cfError{StatusCode: resp.StatusCode}
+		code := 0
 		if len(cfResp.Errors) > 0 {
-			apiErr.Code = cfResp.Errors[0].Code
-			apiErr.Message = cfResp.Errors[0].Message
+			code = cfResp.Errors[0].Code
 		}
-		return res, apiErr
+		return res, newCFError(method, resp.StatusCode, code, nil)
 	}
 
 	// Guard against a non-2xx response that nonetheless claims success (e.g. a
 	// misbehaving proxy/cache): the HTTP layer's own signal must agree.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return res, &cfError{StatusCode: resp.StatusCode, Message: "success=true on a non-2xx response"}
+		return res, newCFError(method, resp.StatusCode, 0, nil)
 	}
 
 	if out != nil && len(cfResp.Result) > 0 {
 		if err := json.Unmarshal(cfResp.Result, out); err != nil {
-			return res, err
+			return res, newCFError(method, resp.StatusCode, 0, err)
 		}
 	}
 	res.resultInfo = cfResp.ResultInfo

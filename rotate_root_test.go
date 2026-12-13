@@ -149,6 +149,7 @@ type rotateFakeCF struct {
 	tokID                  string
 	mu                     sync.Mutex
 	liveValue              string
+	truncateRollResponse   bool
 	verifyCalls, rollCalls int
 }
 
@@ -172,6 +173,10 @@ func (f *rotateFakeCF) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.liveValue = f.liveValue + "-rolled"
+		if f.truncateRollResponse {
+			writeEnvelope(w, http.StatusOK, `{"success":true,"result":`)
+			return
+		}
 		writeEnvelope(w, http.StatusOK, `{"success":true,"result":"`+f.liveValue+`"}`)
 	default:
 		f.t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -219,6 +224,45 @@ func TestRotateRootWALPreflight(t *testing.T) {
 	}
 	if cfg, _ := getConfig(ctx, storage); cfg.APIToken != "OLD" {
 		t.Fatalf("config changed on an aborted rotation")
+	}
+}
+
+// TestRotateRootAmbiguousFailureLeavesWAL: Cloudflare can commit the roll and
+// then return an unreadable response. The old stored value must remain paired
+// with a WAL that lets rollback diagnose the stranded credential.
+func TestRotateRootAmbiguousFailureLeavesWAL(t *testing.T) {
+	const tokID = "abcdef0123456789abcdef0123456789"
+	fake, b, storage := newRotateEnv(t, "OLD", tokID)
+	fake.truncateRollResponse = true
+	ctx := context.Background()
+
+	_, err := rotate(ctx, b, storage)
+	if err == nil || !strings.Contains(err.Error(), "outcome is unknown") {
+		t.Fatalf("expected an unknown-outcome error, got %v", err)
+	}
+	if fake.rollCalls != 1 {
+		t.Fatalf("expected exactly one roll, got %d", fake.rollCalls)
+	}
+	if cfg, _ := getConfig(ctx, storage); cfg.APIToken != "OLD" {
+		t.Fatalf("config changed without a decoded replacement value")
+	}
+
+	walIDs, err := framework.ListWAL(ctx, storage)
+	if err != nil || len(walIDs) != 1 {
+		t.Fatalf("expected the ambiguous rotation WAL to survive, got %v (err=%v)", walIDs, err)
+	}
+	entry, err := framework.GetWAL(ctx, storage, walIDs[0])
+	if err != nil || entry.Kind != walKindRotateRoot {
+		t.Fatalf("unexpected WAL entry %#v (err=%v)", entry, err)
+	}
+
+	cb, _ := b.(*cloudflareBackend)
+	rbErr := cb.walRollback(ctx, &logical.Request{Storage: storage}, entry.Kind, entry.Data)
+	if rbErr == nil || !strings.Contains(rbErr.Error(), "no longer authenticates") {
+		t.Fatalf("rollback should keep flagging the stranded credential, got %v", rbErr)
+	}
+	if ids, listErr := framework.ListWAL(ctx, storage); listErr != nil || len(ids) != 1 {
+		t.Fatalf("rollback should preserve the stranded credential WAL, got %v (err=%v)", ids, listErr)
 	}
 }
 

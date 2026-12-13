@@ -295,8 +295,9 @@ func TestConfigReadOAuthFields(t *testing.T) {
 }
 
 // TestConfigChangeClearsOAuthGrant verifies a grant is dropped exactly when it
-// no longer matches the configuration it was approved for: a different client,
-// different scopes, OAuth mode turned off, or the config deleted.
+// no longer matches the configuration it was approved for: a different account,
+// a different client, different scopes, OAuth mode turned off, or the config
+// deleted.
 func TestConfigChangeClearsOAuthGrant(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -307,6 +308,8 @@ func TestConfigChangeClearsOAuthGrant(t *testing.T) {
 		{"unrelated field keeps the grant", logical.UpdateOperation, map[string]interface{}{"ttl": 120}, true},
 		{"new client secret keeps the grant", logical.UpdateOperation, map[string]interface{}{"oauth_client_secret": "another-secret"}, true},
 		{"same scopes rewritten keep the grant", logical.UpdateOperation, map[string]interface{}{"oauth_scopes": "account-api-tokens.write,workers-r2-bucket-item.write"}, true},
+		{"same account id rewritten keeps the grant", logical.UpdateOperation, map[string]interface{}{"cloudflare_account_id": testAccountID}, true},
+		{"different account id", logical.UpdateOperation, map[string]interface{}{"cloudflare_account_id": "fedcba9876543210fedcba9876543210"}, false},
 		{"different client id", logical.UpdateOperation, map[string]interface{}{"oauth_client_id": "another-client"}, false},
 		{"different scopes", logical.UpdateOperation, map[string]interface{}{"oauth_scopes": "account-api-tokens.write"}, false},
 		{"oauth mode turned off", logical.UpdateOperation, map[string]interface{}{"oauth_client_id": "", "cloudflare_api_token": "parent"}, false},

@@ -31,6 +31,10 @@ func TestCredsR2CredentialsOptIn(t *testing.T) {
 	const tokValue = "v1.0-the-minted-token-value"
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens") {
+			writeTokenCountEnvelope(w, 0)
+			return
+		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens") {
 			writeEnvelope(w, http.StatusOK,
 				`{"success":true,"result":{"id":"`+tokID+`","value":"`+tokValue+`","name":"vault-r2-1"}}`)

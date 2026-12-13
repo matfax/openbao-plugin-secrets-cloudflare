@@ -248,6 +248,10 @@ func TestRoleAndCredsPathParamNotRejected(t *testing.T) {
 	const testPolicies = `[{"permission_groups":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"resources":{"com.cloudflare.api.account.` + testAccountID + `":"*"}}]`
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens") {
+			writeTokenCountEnvelope(w, 0)
+			return
+		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens") {
 			writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-1","value":"minted-val","name":"obao-path-role"}}`)
 			return

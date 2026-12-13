@@ -7,4 +7,4 @@ jobs:
   actionlint:
     permissions:
       contents: read
-    uses: rknightion/.github/.github/workflows/actionlint.yml@2598123943ffb06a4cc8943d7d1cb1a9fa2bec0a # v1.48.1
+    uses: rknightion/.github/.github/workflows/actionlint.yml@6df4ef367477cfa9b13a1a181c76237a71ec0c42 # v1.50.0

@@ -150,6 +150,8 @@ func TestMetricsEndpointFormatFamiliesAndRedaction(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens"):
+			writeTokenCountEnvelope(w, 0)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens"):
 			writeEnvelope(w, http.StatusOK, `{"success":true,"result":{"id":"tok-sensitive-id","value":"tok-sensitive-val","name":"obao-acct-role-1-deadbeef"}}`)
 		case r.Method == http.MethodDelete:
@@ -304,6 +306,8 @@ func TestMetricsOutcomeTableCreds(t *testing.T) {
 				w.Header().Set("Retry-After", ra)
 			}
 			writeEnvelope(w, ps, pb)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens"):
+			writeTokenCountEnvelope(w, 0)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens"):
 			if ra != "" && cs == http.StatusTooManyRequests {
 				w.Header().Set("Retry-After", ra)

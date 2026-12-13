@@ -18,14 +18,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: write
-      packages: write
-      id-token: write # keyless signing identity for the attestations
-      attestations: write # build-provenance attestations
+      contents: read
+    outputs:
+      release-tag: ${{ steps.tag.outputs.tag }}
+      source-commit: ${{ steps.meta.outputs.commit }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      bundle-sha256: ${{ steps.bundle.outputs.sha256 }}
     steps:
       - name: Resolve tag
         id: tag
@@ -115,7 +117,53 @@ jobs:
             > checksums.txt
           cat checksums.txt
 
-      - name: Install verified Trivy release
+      - name: Bundle release files
+        id: bundle
+        run: |
+          set -euo pipefail
+          tar -C dist -cf release-dist.tar \
+            openbao-plugin-secrets-cloudflare_linux_amd64 \
+            openbao-plugin-secrets-cloudflare_linux_arm64 \
+            checksums.txt \
+            LICENCE.md \
+            NOTICE
+          echo "sha256=$(sha256sum release-dist.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload immutable release files
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist-${{ github.run_attempt }}
+          path: release-dist.tar
+          if-no-files-found: error
+          compression-level: 0
+
+  scan:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Download release files for scanning
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: ${{ runner.temp }}/release-artifact
+          merge-multiple: true
+
+      - name: Verify immutable release files
+        env:
+          ARTIFACT_PATH: ${{ runner.temp }}/release-artifact/release-dist.tar
+          EXPECTED_SHA256: ${{ needs.build.outputs.bundle-sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$ARTIFACT_PATH" | sha256sum --check --strict -
+          mkdir dist
+          tar -xf "$ARTIFACT_PATH" -C dist
+
+      - name: Install Trivy for isolated scan
         env:
           RUNNER_ARCH: ${{ runner.arch }}
         run: |
@@ -146,10 +194,12 @@ jobs:
           echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
 
       - name: Scan the built binaries for known vulnerabilities
-        # Read-only: scans dist/ and changes nothing, so the checksums above
-        # (the sha256 OpenBao pins) are untouched. Runs before login and push, so
-        # an unaccepted HIGH/CRITICAL finding stops the release before any image
-        # is published. Unfixed findings are ignored: nothing can be done about them.
+        # This job has no publication authority and scans only its own artifact
+        # copy. The publisher downloads the build job's original artifact by ID
+        # and verifies its build-job digest, so scanner code cannot change the
+        # bytes later published. The job dependency still makes an unaccepted
+        # HIGH/CRITICAL finding stop the release before login or push. Unfixed
+        # findings are ignored: nothing can be done about them.
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           skip-setup-trivy: true
@@ -162,6 +212,39 @@ jobs:
           format: table
           # The action's cache writes a new dated Actions-cache entry every day.
           cache: false
+
+  publish:
+    needs: [build, scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+      id-token: write # keyless signing identity for the attestations
+      attestations: write # build-provenance attestations
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.source-commit }}
+          persist-credentials: false
+
+      - name: Download release files for publication
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: ${{ runner.temp }}/release-artifact
+          merge-multiple: true
+
+      - name: Verify immutable release files
+        env:
+          ARTIFACT_PATH: ${{ runner.temp }}/release-artifact/release-dist.tar
+          EXPECTED_SHA256: ${{ needs.build.outputs.bundle-sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$ARTIFACT_PATH" | sha256sum --check --strict -
+          mkdir dist
+          tar -xf "$ARTIFACT_PATH" -C dist
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -194,7 +277,7 @@ jobs:
         env:
           IMAGE: ghcr.io/${{ github.repository }}
           SOURCE_DIGEST: ${{ steps.push.outputs.digest }}
-          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          RELEASE_TAG: ${{ needs.build.outputs.release-tag }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/index"
@@ -271,7 +354,7 @@ jobs:
         # the just-pushed linux/amd64 image, extract the binary, and
         # compare its hash against the checksums.txt about to be uploaded.
         env:
-          IMAGE: ghcr.io/${{ github.repository }}:${{ steps.tag.outputs.tag }}
+          IMAGE: ghcr.io/${{ github.repository }}:${{ needs.build.outputs.release-tag }}
         run: |
           docker pull --platform linux/amd64 "$IMAGE"
           cid=$(docker create --platform linux/amd64 "$IMAGE")
@@ -295,7 +378,7 @@ jobs:
         # scoped to this job's `contents: write` grant.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          RELEASE_TAG: ${{ needs.build.outputs.release-tag }}
         run: |
           gh release upload "$RELEASE_TAG" \
             dist/openbao-plugin-secrets-cloudflare_linux_amd64 \

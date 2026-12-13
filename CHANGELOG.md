@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.2](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.1...v0.1.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** build with Go 1.27.5 for GO-2026-7052/7051/7038 ([#53](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/53)) ([9775ce3](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/9775ce399b7cac08c5010e871a8e5212f4ae39d9))
+* reserve token capacity, preserve rotation recovery and isolate release scans ([#57](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/issues/57)) ([a07cf02](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/commit/a07cf028cd3eb592c94d6e99fbfdc603c129752d))
+
 ## [0.1.1](https://github.com/rknightion/openbao-plugin-secrets-cloudflare/compare/v0.1.0...v0.1.1) (2026-12-06)
 
 

@@ -123,7 +123,7 @@ A parent API token that can create tokens can create them with permissions it do
    bao write -f cloudflare/config/oauth/start
    ```
 
-   Open the returned `auth_url` (valid for `expires_in` seconds, for one use). After the consent page Cloudflare redirects the browser to `config/oauth/callback`, which answers `Authorization complete.` in plain text. `bao read cloudflare/config` then reports `oauth_authorized` as `true`.
+   Open the returned `auth_url` (valid for `expires_in` seconds, for one use). Treat it as a secret until it is used: whoever opens it first can complete or spoil the authorization. After the consent page Cloudflare redirects the browser to `config/oauth/callback`, which answers `Authorization complete.` in plain text. `bao read cloudflare/config` then reports `oauth_authorized` as `true`.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -137,7 +137,7 @@ What an operator needs to know that the fields do not say:
 
 - **Only the operator's browser calls the callback.** Cloudflare redirects the browser; its servers never connect to OpenBao. The redirect URI therefore has to be reachable from where the consent is approved, not from the internet. The callback is the one unauthenticated path that changes state, and it does so only for the `state` value that `config/oauth/start` handed to an authenticated caller.
 - **The grant is the credential.** The refresh token is kept in seal-wrapped storage under `oauth/`; the access token is held in memory and refreshed when it nears expiry. Neither is returned by any path.
-- **A grant belongs to its client and scopes.** Changing `oauth_client_id` or `oauth_scopes`, turning OAuth mode off, or deleting the config discards the stored grant, and the mount needs a new consent. The plugin does not revoke the grant at Cloudflare: do that in the dashboard.
+- **A grant belongs to its account, client and scopes.** Changing `cloudflare_account_id`, `oauth_client_id` or `oauth_scopes`, turning OAuth mode off, or deleting the config discards the stored grant, and the mount needs a new consent. The plugin does not revoke the grant at Cloudflare: do that in the dashboard.
 - **A lost grant stops minting until a person consents again.** If Cloudflare no longer accepts the grant, `creds` fails with an error that names `config/oauth/start`, and `oauth_authorized` turns `false`. Leases that end in the meantime are cleared without deleting their tokens, which then end at their `expires_on` backstop; a later tidy pass removes them.
 - **The hourly tidy pass also keeps the grant in use.** With `disable_periodic_tidy=true` an idle mount does not touch the grant between mints.
 
@@ -221,6 +221,7 @@ token_name         obao-dns-editor-1733497200-a1b2c3d4
 
 - **Token naming**: Minted tokens are named `obao-<role>-<unix>-<8 hex>` (role truncated to 64 runes, followed by the Unix timestamp and 4 random bytes in hex, 89 characters maximum). The `obao-` prefix distinguishes tokens owned by this plugin during tidy passes.
 - **Lease lifecycle and backstop**: Each minted token is leased by OpenBao. Renewals (`bao lease renew <lease_id>`) stay capped by the effective `ttl` and `max_ttl` recorded at mint time. When the lease expires or is revoked (`bao lease revoke <lease_id>`), OpenBao deletes the token from Cloudflare (treating HTTP 404 as already revoked so leases never wedge). Cloudflare `expires_on` is set to `now + effective_max_ttl + 5m` as a backstop if OpenBao never revokes.
+- **Shared quota headroom**: Before each mint, the plugin reads Cloudflare's shared token count, including expired tokens, and refuses creation once 90% of the account or user allocation is occupied. The check and create are serialized within the mount so concurrent credential requests cannot race through the remaining budget. Revocation and tidy make capacity available to later requests by deleting tokens from Cloudflare.
 
 ## R2 S3 Credentials
 
@@ -340,3 +341,28 @@ export CLOUDFLARE_API_TOKEN="<account-parent-token>"
 
 go test -tags acceptance -run TestAcceptance -v ./...
 ```
+
+The OAuth mode case, `TestAcceptance_OAuth`, runs only when `CLOUDFLARE_OAUTH_CLIENT_ID` is set. It mints a role inside the granted scopes, checks that a `DNS Write` role is refused, revokes the lease and checks the token is gone from Cloudflare's token list, runs a tidy pass, and forces a refresh that logs the access token lifetime and whether the refresh token rotated. It uses a grant of its own, so give it its own consent, never the refresh token of a mount in use:
+
+```sh
+export OPENBAO_ACC=1
+export CLOUDFLARE_ACCOUNT_ID="<32-hex-account-id>"
+export CLOUDFLARE_OAUTH_CLIENT_ID="<client-id>"
+export CLOUDFLARE_OAUTH_CLIENT_SECRET="<client-secret>"
+export CLOUDFLARE_OAUTH_REDIRECT_URI="<a redirect URI registered on the client>"
+export CLOUDFLARE_OAUTH_TEST_BUCKET="<r2-bucket>"   # the role inside the scopes targets this bucket
+# Optional:
+# export CLOUDFLARE_OAUTH_SCOPES="account-api-tokens.write,workers-r2-bucket-item.write"
+# export CLOUDFLARE_TEST_R2=1                      # also check the derived R2 S3 fields
+
+# First run: logs a consent URL and a code verifier, then skips.
+go test -tags acceptance -run TestAcceptance_OAuth -v .
+# Approve the consent, then within ten minutes pass the URL the browser was redirected to
+# (the page there may show an error; only the URL matters):
+CLOUDFLARE_OAUTH_CODE_VERIFIER="<from the log>" CLOUDFLARE_OAUTH_CALLBACK_URL="<redirected URL>" \
+  go test -tags acceptance -run TestAcceptance_OAuth -v .
+# Later runs: the test logs the refresh token to use next whenever it changed.
+CLOUDFLARE_OAUTH_REFRESH_TOKEN="<from the log>" go test -tags acceptance -run TestAcceptance_OAuth -v .
+```
+
+The log holds the refresh token in clear text, so run this case on your own machine, not in a shared CI log.

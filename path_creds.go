@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -22,7 +23,17 @@ const (
 	// so the full name ("obao-" + role + "-" + unix + "-" + 8 hex) stays within
 	// 89 characters even for long role names.
 	maxTokenRoleNameLen = 64
+
+	// Cloudflare's documented shared token allocations. Admission stops at 90%
+	// so callers of this plugin cannot consume the capacity reserved for
+	// unrelated workloads in the same account or user context.
+	cloudflareAccountTokenQuota = 500
+	cloudflareUserTokenQuota    = 50
+	accountTokenSafetyBudget    = cloudflareAccountTokenQuota * 9 / 10
+	userTokenSafetyBudget       = cloudflareUserTokenQuota * 9 / 10
 )
+
+var errTokenSafetyBudgetExhausted = errors.New("cloudflare token safety budget exhausted")
 
 func formatTokenName(roleName string, now time.Time, suffix []byte) string {
 	role := roleName
@@ -177,8 +188,15 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 		}}
 	}
 
-	token, err := client.createToken(ctx, scope, tokenReq)
+	token, err := b.createTokenWithinSafetyBudget(ctx, client, scope, tokenReq)
 	if err != nil {
+		if errors.Is(err, errTokenSafetyBudgetExhausted) {
+			return nil, logical.CodedError(
+				http.StatusTooManyRequests,
+				"cloudflare %s token safety budget is exhausted; revoke tokens or run tidy before minting more",
+				scope.Type,
+			)
+		}
 		if isRateLimitedError(err) {
 			outcome = metricOutcomeRateLimited
 		}
@@ -228,6 +246,34 @@ func (b *cloudflareBackend) pathCredsRead(ctx context.Context, req *logical.Requ
 
 	outcome = metricOutcomeSuccess
 	return resp, nil
+}
+
+// createTokenWithinSafetyBudget checks the shared Cloudflare token count and
+// creates at most one token while holding the mint admission lock. The count
+// includes expired tokens because Cloudflare keeps them in the allocation until
+// deletion; successful revocation and tidy therefore release capacity without
+// a separate plugin-side reservation ledger.
+func (b *cloudflareBackend) createTokenWithinSafetyBudget(ctx context.Context, client *cloudflareClient, scope tokenScope, req *createTokenRequest) (*tokenResult, error) {
+	b.mintMu.Lock()
+	defer b.mintMu.Unlock()
+
+	tokens, info, err := client.listTokens(ctx, scope, 1)
+	if err != nil {
+		return nil, fmt.Errorf("checking cloudflare token safety budget: %w", err)
+	}
+	if info == nil || info.TotalCount < len(tokens) {
+		return nil, errors.New("checking cloudflare token safety budget: cloudflare response missing valid total_count")
+	}
+
+	budget := accountTokenSafetyBudget
+	if scope.Type == tokenTypeUser {
+		budget = userTokenSafetyBudget
+	}
+	if info.TotalCount >= budget {
+		return nil, errTokenSafetyBudgetExhausted
+	}
+
+	return client.createToken(ctx, scope, req)
 }
 
 // policiesNeedNameResolution reports whether any policy references a permission

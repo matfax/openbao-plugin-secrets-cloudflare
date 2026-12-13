@@ -6,6 +6,9 @@ golangci_lint_version := "2.15.0"
 # renovate: datasource=go depName=golang.org/x/tools
 x_tools_version := "0.53.0"
 
+# renovate: datasource=go depName=golang.org/x/vuln
+govulncheck_version := "1.10.0"
+
 tools := justfile_directory() / ".tools"
 export PATH := tools + ":" + env('PATH')
 
@@ -19,7 +22,7 @@ setup:
     mkdir -p "{{ tools }}"
     GOBIN="{{ tools }}" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v{{ golangci_lint_version }}
     GOBIN="{{ tools }}" go install golang.org/x/tools/cmd/deadcode@v{{ x_tools_version }}
-    command -v govulncheck >/dev/null || go install golang.org/x/vuln/cmd/govulncheck@latest
+    GOBIN="{{ tools }}" go install golang.org/x/vuln/cmd/govulncheck@v{{ govulncheck_version }}
 
 # format Go source and this justfile in place
 [group('check')]

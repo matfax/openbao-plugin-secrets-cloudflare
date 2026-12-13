@@ -275,6 +275,10 @@ func newOAuthMintAPI(t *testing.T) *oauthMintAPI {
 		a.bearers = append(a.bearers, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 		onCreate := a.onCreate
 		a.mu.Unlock()
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tokens") {
+			writeTokenCountEnvelope(w, 0)
+			return
+		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tokens") {
 			if onCreate != nil {
 				onCreate()
@@ -635,7 +639,7 @@ func TestOAuthAccessTokenCacheAndRefresh(t *testing.T) {
 		t.Fatalf("refreshes after the new access token was cached = %d, want 1", n)
 	}
 
-	want := []string{"access-token-1", "access-token-1", "access-token-2", "access-token-2"}
+	want := []string{"access-token-1", "access-token-1", "access-token-1", "access-token-1", "access-token-2", "access-token-2", "access-token-2", "access-token-2"}
 	if got := api.seenBearers(); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("bearer tokens sent to cloudflare = %v, want %v", got, want)
 	}

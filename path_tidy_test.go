@@ -1033,9 +1033,9 @@ func TestTidySelectionRawJSONMissingNullAndZeroExpiry(t *testing.T) {
 	}
 }
 
-// TestTidyErrorScrubbing verifies that account_id (case-insensitively) and
-// parentToken are scrubbed from tidy/status even when Cloudflare echoes them in
-// a *cfError message or when a *url.Error has a nil inner Err.
+// TestTidyErrorScrubbing verifies that centralized client errors and the tidy
+// fallback never disclose account IDs, parent tokens, upstream messages, or
+// request URLs.
 func TestTidyErrorScrubbing(t *testing.T) {
 	const (
 		acctID      = "0123456789abcdef0123456789abcdef"
@@ -1082,8 +1082,11 @@ func TestTidyErrorScrubbing(t *testing.T) {
 	if strings.Contains(string(rawJSON), parentToken) {
 		t.Fatalf("tidy/status leaked parentToken: %s", string(rawJSON))
 	}
-	if !strings.Contains(string(rawJSON), "[redacted]") {
-		t.Fatalf("expected [redacted] placeholder in scrubbed error, got: %s", string(rawJSON))
+	if strings.Contains(string(rawJSON), "Could not route") {
+		t.Fatalf("tidy/status leaked upstream error message: %s", string(rawJSON))
+	}
+	if !strings.Contains(string(rawJSON), "GET") || !strings.Contains(string(rawJSON), "status 400") || !strings.Contains(string(rawJSON), "code 7003") {
+		t.Fatalf("tidy/status omitted safe operation, status, or code: %s", string(rawJSON))
 	}
 
 	// Also verify *url.Error with nil inner Err does not fall through to urlErr.Error().
@@ -1286,8 +1289,11 @@ func TestTidyOAuthMode(t *testing.T) {
 		if strings.Contains(string(rawJSON), "access-token-1") {
 			t.Fatalf("tidy/status leaked the access token: %s", rawJSON)
 		}
-		if !strings.Contains(string(rawJSON), "[redacted]") {
-			t.Fatalf("expected the echoed access token to be redacted, got: %s", rawJSON)
+		if strings.Contains(string(rawJSON), "denied for") {
+			t.Fatalf("tidy/status leaked the upstream error message: %s", rawJSON)
+		}
+		if !strings.Contains(string(rawJSON), "GET") || !strings.Contains(string(rawJSON), "status 403") || !strings.Contains(string(rawJSON), "code 9109") {
+			t.Fatalf("tidy/status omitted safe operation, status, or code: %s", rawJSON)
 		}
 	})
 

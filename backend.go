@@ -39,6 +39,10 @@ type cloudflareBackend struct {
 	// same storage key across a Get+Put, so without this two concurrent writes
 	// could lose an update (e.g. a rotated parent token clobbered back).
 	lock sync.RWMutex
+	// mintMu serializes the shared-token-count check with token creation. Without
+	// it, concurrent creds requests could all observe the same remaining quota
+	// and race past the safety budget before Cloudflare updates total_count.
+	mintMu sync.Mutex
 	// apiBaseURL, when non-empty, overrides the Cloudflare API base URL for
 	// every client this backend builds. It is not settable through any
 	// configured path: unit tests assign it directly, and the compiled plugin
