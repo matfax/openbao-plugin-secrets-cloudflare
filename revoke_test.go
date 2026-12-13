@@ -179,6 +179,31 @@ func TestRevokeOAuthMode(t *testing.T) {
 		}
 	})
 
+	t.Run("refused_client_keeps_the_lease", func(t *testing.T) {
+		// A refused client (a rotated client secret, say) leaves the grant in
+		// place and an operator can fix it, so the token must still be deleted.
+		oauth, api, b, storage, clk, minted := setup(t)
+		clk.Advance(2 * time.Hour)
+		oauth.setRespond(func(url.Values) (int, string) {
+			return http.StatusUnauthorized, `{"error":"invalid_client"}`
+		})
+
+		if resp, err := revokeLease(b, storage, minted); err == nil {
+			t.Fatalf("revoke must fail so the lease is retried, got resp=%v", resp)
+		}
+		if got := api.deletes.Load(); got != 0 {
+			t.Fatalf("delete calls = %d, want 0", got)
+		}
+
+		oauth.setRespond(nil)
+		if resp, err := revokeLease(b, storage, minted); err != nil || (resp != nil && resp.IsError()) {
+			t.Fatalf("revoke after the client is fixed: err=%v resp=%v", err, resp)
+		}
+		if got := api.deletes.Load(); got != 1 {
+			t.Fatalf("delete calls after the retry = %d, want 1", got)
+		}
+	})
+
 	t.Run("rejected_access_token_converges_in_two_attempts", func(t *testing.T) {
 		oauth, api, b, storage, _, minted := setup(t)
 		// The grant was revoked at Cloudflare while the cached access token

@@ -1345,6 +1345,27 @@ func TestTidyOAuthMode(t *testing.T) {
 		}
 	})
 
+	t.Run("refresh_failure_does_not_block_the_user_context", func(t *testing.T) {
+		// A token endpoint outage says nothing about the user parent token,
+		// whose tokens must still be tidied.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeEnvelope(w, http.StatusOK, `{"success":true,"result":[]}`)
+		}))
+		defer srv.Close()
+
+		oauth := newFakeOAuthServer(t)
+		b, storage, clk := newOAuthTestBackend(t, srv.URL, oauth)
+		authorizeOAuth(t, b, storage)
+		mustWrite(t, ctx, b, storage, "config", map[string]interface{}{"cloudflare_user_api_token": "user-parent"})
+		clk.Advance(2 * time.Hour)
+		oauth.setRespond(func(url.Values) (int, string) { return http.StatusServiceUnavailable, `busy` })
+
+		status := runTidy(t, b, storage)
+		if types := targetTypes(t, status); !slices.Equal(types, []string{tokenTypeUser}) {
+			t.Fatalf("tidy targets = %v, want [user]", types)
+		}
+	})
+
 	t.Run("no_grant_means_no_account_target", func(t *testing.T) {
 		var calls atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

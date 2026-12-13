@@ -715,6 +715,63 @@ func TestOAuthRotationPersistFailureIssuesNothing(t *testing.T) {
 // TestOAuthRefreshFailures separates a grant Cloudflare no longer accepts
 // (stored token removed, operator told to authorize again) from a failure a
 // retry can fix (stored token kept).
+// TestOAuthRefreshOutlivesACancelledRequest covers a caller that goes away
+// while the refresh is in flight. Cloudflare has already rotated the refresh
+// token by then, so abandoning the response would lose the grant for good.
+func TestOAuthRefreshOutlivesACancelledRequest(t *testing.T) {
+	oauth := newFakeOAuthServer(t)
+	api := newOAuthMintAPI(t)
+	b, storage, clk := newOAuthTestBackend(t, api.srv.URL, oauth)
+	authorizeOAuth(t, b, storage)
+	writeOAuthTestRole(t, b, storage)
+	clk.Advance(2 * time.Hour)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	oauth.setRespond(func(url.Values) (int, string) {
+		cancel()
+		time.Sleep(100 * time.Millisecond) // let the client see the cancellation
+		return 0, ""                       // then answer normally, rotating the token
+	})
+
+	// The mint itself may fail, since its caller has gone.
+	_, _ = b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.ReadOperation,
+		Path:      "creds/r",
+		Storage:   storage,
+	})
+
+	if got, want := storedRefreshToken(t, storage), oauth.currentRefreshToken(); got != want {
+		t.Fatalf("stored refresh token = %q, want the rotated %q", got, want)
+	}
+}
+
+// TestOAuthTransientFailureKeepsAUsableAccessToken: tidy asks for a longer
+// remaining lifetime than a mint does. When its early refresh fails for a
+// reason a retry can fix, mints must still use the token that is still valid.
+func TestOAuthTransientFailureKeepsAUsableAccessToken(t *testing.T) {
+	ctx := context.Background()
+	oauth := newFakeOAuthServer(t)
+	api := newOAuthMintAPI(t)
+	b, storage, clk := newOAuthTestBackend(t, api.srv.URL, oauth)
+	authorizeOAuth(t, b, storage)
+	writeOAuthTestRole(t, b, storage)
+	clk.Advance(55 * time.Minute) // five minutes of the access token left
+	oauth.setRespond(func(url.Values) (int, string) { return http.StatusServiceUnavailable, `busy` })
+
+	if _, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.UpdateOperation,
+		Path:      "tidy",
+		Storage:   storage,
+	}); err == nil {
+		t.Fatal("tidy must report the failed refresh on an account-only mount")
+	}
+	if n := len(oauth.requests("refresh_token")); n != 1 {
+		t.Fatalf("refreshes by tidy = %d, want 1", n)
+	}
+	mustCreds(t, ctx, b, storage, "r")
+}
+
 func TestOAuthRefreshFailures(t *testing.T) {
 	setup := func(t *testing.T) (*fakeOAuthServer, *oauthMintAPI, *cloudflareBackend, logical.Storage) {
 		oauth := newFakeOAuthServer(t)

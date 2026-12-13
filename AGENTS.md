@@ -96,14 +96,17 @@ that work; nothing here depends on it.
   (`client.go`), unknown-field validator (`fields.go`), Prometheus collectors (`metrics.go`), R2
   keypair helpers (`r2.go`), leased secret definition (`secret_token.go`), input validators
   (`validate.go`), and one `path_<name>.go` file per endpoint family (`path_config.go`,
-  `path_roles.go`, `path_creds.go`, `path_tidy.go`, `path_info.go`, `path_metrics.go`).
+  `path_config_oauth.go`, `path_roles.go`, `path_creds.go`, `path_tidy.go`, `path_info.go`,
+  `path_metrics.go`). `oauth.go` holds the OAuth grant of the account context.
 - `cmd/openbao-plugin-secrets-cloudflare/main.go` is the thin `plugin.ServeMultiplex` entrypoint and
   `--version` printer.
 - `Factory` in `backend.go` registers all paths in `newBackend()`. A path does not exist until
   registered there.
-- `PathsSpecial.Unauthenticated` is strictly `["info", "metrics"]`. Think carefully before adding
-  anything to it.
-- `PathsSpecial.SealWrapStorage` includes `"config"` (`configStoragePath`).
+- `PathsSpecial.Unauthenticated` is strictly `["info", "metrics", "config/oauth/callback"]`. Think
+  carefully before adding anything to it. The callback is there because a browser redirected by
+  Cloudflare has no OpenBao token; it must change nothing and send nothing until the single-use
+  `state` of a pending authorization matches.
+- `PathsSpecial.SealWrapStorage` includes `"config"` (`configStoragePath`) and the `oauth/` prefix.
 - Wrap every write/update operation in `withFieldValidator` (`fields.go`) so unknown request fields
   return HTTP 400 rather than being silently ignored.
 - `PluginVersion` and `BuildRevision` (`backend.go`) are populated from `-ldflags` `-X main.version=...`

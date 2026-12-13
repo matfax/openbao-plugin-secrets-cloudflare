@@ -247,7 +247,8 @@ func (b *cloudflareBackend) clean(ctx context.Context) {
 //  3. User context once (when user parent token is set)
 //
 // In OAuth mode the account parent token is the access token of the grant.
-// With no usable grant the pass has no account targets. periodic says the
+// With no usable grant the pass has no account targets, and the same goes for
+// a failed refresh when there is a user context to tidy. periodic says the
 // snapshot is for the scheduled pass, which disable_periodic_tidy turns off.
 func (b *cloudflareBackend) snapshotTidyTargets(ctx context.Context, s logical.Storage, periodic bool) (*cloudflareConfig, []tidyTarget, error) {
 	// A refresh talks to the token endpoint, which must not happen under
@@ -347,6 +348,11 @@ func (b *cloudflareBackend) tidyOAuthToken(ctx context.Context, s logical.Storag
 	}
 	token, err := b.oauthAccessToken(ctx, s, cfg, tidyPassTimeout)
 	if errors.Is(err, errOAuthNotAuthorized) {
+		return "", nil
+	}
+	if err != nil && cfg.UserAPIToken != "" {
+		// The user context does not depend on the grant, so its tidy goes on.
+		b.Logger().Warn("tidy is skipping the account context: no access token", "error", err)
 		return "", nil
 	}
 	return token, err

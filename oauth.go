@@ -54,6 +54,12 @@ var errOAuthNotAuthorized = errors.New("the oauth grant is missing or was refuse
 // error, or the grant could not be read from or written to storage.
 var errOAuthUnavailable = errors.New("the oauth access token could not be obtained")
 
+// errOAuthClientRefused accompanies errOAuthNotAuthorized when the token
+// endpoint refused the refresh for a reason other than the grant itself. The
+// grant is kept and works again once the operator fixes the client, so a lease
+// revoke must be retried rather than cleared.
+var errOAuthClientRefused = errors.New("cloudflare refused the oauth client")
+
 // oauthErrorCodePattern matches the error codes of RFC 6749. Anything else a
 // token endpoint or a redirect puts in an error field is never logged.
 var oauthErrorCodePattern = regexp.MustCompile(`^[a-z_]{1,64}$`)
@@ -224,6 +230,12 @@ func (b *cloudflareBackend) oauthAccessToken(ctx context.Context, s logical.Stor
 		return b.oauthAccess, nil
 	}
 
+	// From here the work must finish even if the caller goes away: Cloudflare
+	// may rotate the refresh token on receipt, and abandoning the response or
+	// the write below would lose the grant.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*oauthHTTPTimeout)
+	defer cancel()
+
 	// The refresh token is read from storage on every refresh and never kept
 	// in memory, so a grant replaced or removed through another request is
 	// seen at once.
@@ -243,11 +255,13 @@ func (b *cloudflareBackend) oauthAccessToken(ctx context.Context, s logical.Stor
 		"client_secret": {config.OAuthClientSecret},
 	})
 	if err != nil {
-		b.oauthAccess, b.oauthAccessExpiry = "", time.Time{}
 		var refused *oauthRefusedError
 		if !errors.As(err, &refused) {
+			// The cached access token stays: a caller that needs less
+			// remaining lifetime than this one can still use it.
 			return "", fmt.Errorf("%w: %w", errOAuthUnavailable, err)
 		}
+		b.oauthAccess, b.oauthAccessExpiry = "", time.Time{}
 		if refused.Code == "invalid_grant" {
 			// The grant is gone at Cloudflare. Drop the dead refresh token so
 			// config reads report oauth_authorized=false.
@@ -255,10 +269,10 @@ func (b *cloudflareBackend) oauthAccessToken(ctx context.Context, s logical.Stor
 				b.Logger().Error("the oauth grant is no longer valid and its stored refresh token could not be removed", "error", delErr)
 			}
 			b.Logger().Error("the oauth grant is no longer valid; write to config/oauth/start and approve the consent again")
-		} else {
-			b.Logger().Error("the oauth token endpoint refused the refresh; check the oauth client settings", "error_class", refused.Code, "status", refused.StatusCode)
+			return "", errOAuthNotAuthorized
 		}
-		return "", errOAuthNotAuthorized
+		b.Logger().Error("the oauth token endpoint refused the refresh; check the oauth client settings", "error_class", refused.Code, "status", refused.StatusCode)
+		return "", fmt.Errorf("%w (%w)", errOAuthNotAuthorized, errOAuthClientRefused)
 	}
 
 	// A rotated refresh token is persisted before the access token is used for

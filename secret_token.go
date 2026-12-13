@@ -83,7 +83,7 @@ func (b *cloudflareBackend) secretTokenRevoke(ctx context.Context, req *logical.
 	}
 	token, err := b.parentCredential(ctx, req.Storage, config, scope.Type)
 	if err != nil {
-		if errors.Is(err, errOAuthUnavailable) {
+		if errors.Is(err, errOAuthUnavailable) || errors.Is(err, errOAuthClientRefused) {
 			// Worth retrying: OpenBao keeps the lease and calls revoke again.
 			return nil, fmt.Errorf("error revoking cloudflare token %s: %w", tokenID, err)
 		}
